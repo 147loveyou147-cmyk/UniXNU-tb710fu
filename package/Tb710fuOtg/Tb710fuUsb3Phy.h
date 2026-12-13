@@ -58,7 +58,7 @@ static constexpr Setting kTb710fuQmpInit[] = {
 struct State {
     MmioRegion gcc, domain, phy;
     uint32_t power, aux, commonAux, pipe, pipeSource, auxConfig, phyReset, commonReset;
-    uint32_t savedClock, savedExtra, savedGen1, savedSparse;
+    uint32_t savedClock, savedExtra, savedGen1, savedLfpsTim, savedSparse;
     bool sparseControl, suspendAfterStart, guardEnumeration;
     bool rail, domainChanged, clocksChanged, started, ready, reverse;
     bool linkConfigured;

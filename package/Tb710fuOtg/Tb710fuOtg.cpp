@@ -360,9 +360,13 @@ static bool selectPipeClock(volatile uint32_t *qs, bool superspeed)
 
 // DWC_usb31 1.90a has a separate link register bank at 0xd000.
 // Offsets here are relative to the global window at 0xc000.
+constexpr unsigned kLinkLfpsRxTim = 0x1010 / 4; // DWC31_LINK_LU3LFPSRXTIM(0)
 constexpr unsigned kLinkControl = 0x1024 / 4;
 constexpr unsigned kLinkDebug = 0x1050 / 4;
 constexpr unsigned kExtraInput = 0x1e4 / 4;
+constexpr uint32_t kLfpsU3ExitMask = (0xffu << 16) | 0xffu;
+// Qualcomm dwc3_msm: reduce U3 exit LFPS handshake timer (8 us -> ~300 ns: Gen2=6, Gen1=5).
+constexpr uint32_t kLfpsU3Exit300ns = (6u << 16) | 5u;
 // Qualcomm dwc3_msm host start: schedule control stages in separate microframes.
 constexpr uint32_t kSparseControl = 1u << 17; // GUCTL.SPRSCTRLTRANSEN
 
@@ -374,26 +378,30 @@ static bool configureHostLink(volatile uint32_t *g, volatile uint32_t *qs, bool 
     auto &st = Usb3Phy::state;
     if (!host && !st.linkConfigured) return true;
     volatile uint32_t &clock = g[0x11c / 4], &extra = qs[kExtraInput], &ll = g[kLinkControl];
-    const uint32_t c = clock, e = extra, l = ll;
-    if (c == UINT32_MAX || e == UINT32_MAX || l == UINT32_MAX) return false;
+    volatile uint32_t &lfps = g[kLinkLfpsRxTim];
+    const uint32_t c = clock, e = extra, l = ll, t = lfps;
+    if (c == UINT32_MAX || e == UINT32_MAX || l == UINT32_MAX || t == UINT32_MAX) return false;
     if (host) {
         st.savedClock = c & forceUtmi;
         st.savedExtra = e & disableSS;
         st.savedGen1 = l & forceGen1;
+        st.savedLfpsTim = t & kLfpsU3ExitMask;
         st.linkConfigured = true;
     }
     const uint32_t wantC = (c & ~forceUtmi) | (host ? 0u : st.savedClock);
     const uint32_t wantE = (e & ~disableSS) | (host ? 0u : st.savedExtra);
     const uint32_t wantL = (l & ~forceGen1) | (host && gen1 ? forceGen1 : st.savedGen1);
+    const uint32_t wantT = (t & ~kLfpsU3ExitMask) | (host ? kLfpsU3Exit300ns : st.savedLfpsTim);
     // Enter only with PIPE running. Restore CDC's clock request before
     // switching QSCRATCH back to UTMI and shutting down the QMP.
     if (l != wantL) ll = wantL;
+    if (t != wantT) lfps = wantT;
     if (c != wantC) clock = wantC;
     if (e != wantE) extra = wantE;
     barrier();
     const uint32_t afterC = clock, afterE = extra, afterL = ll;
-    printf("TB710FU OTG: link host=%u clk=%08x->%08x extra=%08x->%08x ll=%08x->%08x ltssm=%08x\n",
-           host ? 1u : 0u, c, afterC, e, afterE, l, afterL, g[kLinkDebug]);
+    printf("TB710FU OTG: link host=%u clk=%08x->%08x extra=%08x->%08x ll=%08x->%08x lfps=%08x->%08x ltssm=%08x\n",
+           host ? 1u : 0u, c, afterC, e, afterE, l, afterL, t, lfps, g[kLinkDebug]);
     return !(((afterC ^ wantC) & forceUtmi) | ((afterE ^ wantE) & disableSS) |
              ((afterL ^ wantL) & forceGen1));
 }
@@ -492,7 +500,9 @@ bool switchDwc3Role(bool host)
     auto &phy = Usb3Phy::state;
     if (host) {
         phy.guardEnumeration = usb3Mode == 8 && phy.ready && phy.linkConfigured;
-        phy.suspendAfterStart = (usb3Mode == 7 && phy.ready && phy.linkConfigured) || phy.guardEnumeration;
+        // Mode 7 tests post-start SUSPHY=1; Mode 8 keeps SUSPHY=0 while host is
+        // active so PIPE clock gating never stalls U3->U0 LFPS exit on SCSI/Bulk I/O.
+        phy.suspendAfterStart = usb3Mode == 7 && phy.ready && phy.linkConfigured;
     }
     if (host && usb3Mode == 6 && phy.linkConfigured) {
         phy.savedSparse = gbl.va[0x12c / 4] & kSparseControl;
@@ -606,6 +616,9 @@ static void tb710fu_xhci_regWrite32(void *, uint64_t base, uint32_t offset, uint
             __atomic_store_n(&gSsResetBefore, before, __ATOMIC_RELAXED);
             __atomic_store_n(&gSsResetWrite, value, __ATOMIC_RELAXED);
         }
+    } else if (pageOff == 0x434u) {
+        // PORTPMSC2: enforce snps,dis-u1-entry-quirk / snps,dis-u2-entry-quirk (clear U1/U2 timeouts & FLA)
+        value &= ~0x0001ffffu;
     } else if (pageOff == 0x424u) {
         // PORTPMSC1: disable USB2 Hardware LPM (HLE bit 3) per SM8650 DTB snps,usb2-lpm-disable
         value &= ~(1u << 3);
@@ -1330,10 +1343,13 @@ static OtgRole enterHostMode()
             const uint32_t gsbusBefore = gbl.va[0x100 / 4];
             const uint32_t guctlBefore = gbl.va[0x12c / 4];
             gbl.va[0x200 / 4] = u2Before & ~((1u << 6) | (1u << 8));
-            // Keep SUSPHY clear through DCTL reset and xHCI start. Qualcomm
-            // enables it only after host init, with the real PIPE clock running.
+            // Keep SUSPHY clear unless mode 7 explicitly tests post-start SUSPHY,
+            // and re-apply LU3LFPSRXTIM (300 ns U3 exit handshake) after HCRST.
             const uint32_t suspend = Usb3Phy::state.suspendAfterStart ? (1u << 17) : 0u;
             gbl.va[0x2c0 / 4] = (pipeBefore & ~((1u << 27) | (1u << 17))) | suspend;
+            if (Usb3Phy::state.linkConfigured) {
+                gbl.va[kLinkLfpsRxTim] = (gbl.va[kLinkLfpsRxTim] & ~kLfpsU3ExitMask) | kLfpsU3Exit300ns;
+            }
             gbl.va[0x100 / 4] = (gsbusBefore & 0x0000ffffu) | 0xbbbb0000u;
             gbl.va[0x12c / 4] = guctlBefore | (1u << 14) |
                 (Usb3Phy::state.sparseControl ? kSparseControl : 0u);
@@ -1341,6 +1357,11 @@ static OtgRole enterHostMode()
             if (Usb3Phy::state.sparseControl)
                 printf("TB710FU OTG: sparse post-xhci guctl=%08x\n", gbl.va[0x12c / 4]);
             volatile uint32_t *op = gXhciRegs.va + capLen / 4u;
+            if (Usb3Phy::state.linkConfigured) {
+                // Clear U1/U2 LPM timeouts on SS Port 2 per SM8650 snps,dis-u1/u2-entry-quirk.
+                op[0x414 / 4] = op[0x414 / 4] & ~0x0001ffffu;
+                barrier();
+            }
             const uint32_t p1a = op[0x400 / 4], p2a = op[0x410 / 4];
             if (Usb3Phy::state.linkConfigured) {
                 // Sample the controller's own LTSSM during port power-up.
@@ -1519,6 +1540,7 @@ static void otgWorker(void *, wait_result_t)
         uint32_t firstDbPort = 0, firstDbTick = 0, firstSuspendTick = 0;
         uint32_t resumeTick = 0, lastResumeTick = 0, resumeCount = 0;
         uint32_t enumerationTick = 0, prevPls = 0;
+        bool ssEnumerated = false;
         uint32_t states = 0;
         uint32_t events = 0;
         while (gRoleWanted == gRoleApplied) {
@@ -1551,6 +1573,13 @@ static void otgWorker(void *, wait_result_t)
                     if (gCableDetached) {
                         __atomic_store_n(&gSsGuard, 0u, __ATOMIC_RELEASE);
                         enumerationTicks = 0;
+                        ssEnumerated = false;
+                    } else if (Usb3Phy::state.guardEnumeration && ssEnumerated && !enumerating &&
+                               ((p2 >> 5) & 15u) == 3u) {
+                        // Match USB2 Port 1 behavior: keep an enumerated SS device in U0 so
+                        // post-enumeration SCSI INQUIRY/MODE_SENSE and fskit mount never hit
+                        // a 10 s U3 wake timeout.
+                        (void)resumeEarlySs(gXhciRegs.va + (cap + 0x410u) / 4u);
                     }
                     if (enumerating && !gCableDetached) {
                         enumerationStates |= 1u << ((p2 >> 5) & 15u);
@@ -1582,8 +1611,11 @@ static void otgWorker(void *, wait_result_t)
                             lastResumeTick = tick;
                             ++resumeCount;
                         }
-                        // Enumerated: stop sampling so normal idle suspend is untouched.
-                        if (dbDelta >= kSsEnumDoneDb && tick >= kSsEnumTraceTicks) enumerationTicks = 1;
+                        // Enumerated: stop 1 ms sampling and arm steady-state U0 keep-awake.
+                        if (dbDelta >= kSsEnumDoneDb) {
+                            ssEnumerated = true;
+                            if (tick >= kSsEnumTraceTicks) enumerationTicks = 1;
+                        }
                         --enumerationTicks;
                         const bool report = !enumerationTicks ||
                             (tick <= kSsEnumTraceTicks ? tick % 100u == 0u : tick % 1000u == 0u);
@@ -1621,6 +1653,7 @@ static void otgWorker(void *, wait_result_t)
                                                                                    : kSsEnumTraceTicks;
                                 enumerationTick = prevPls = 0;
                                 resumeTick = lastResumeTick = resumeCount = 0;
+                                ssEnumerated = false;
                             }
                             samples = 200;
                         } else if (samples % 50u) {
