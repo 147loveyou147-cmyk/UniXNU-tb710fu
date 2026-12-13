@@ -22,4 +22,32 @@ int iris_media_close(unsigned device, uint32_t session);
 int iris_media_ioctl(unsigned device, uint32_t session, uint32_t code, void *payload, uint32_t out, uint32_t in);
 /* VIDIOC_QBUF of a USERPTR buffer: `memory` holds the plane (prepared by the caller, at least the plane's length). */
 int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemoryDescriptor *memory);
+struct IrisEncodeOptions {
+    uint32_t bitrate = 20000000, fpsQ16 = 30u << 16, interval = 0, durationQ16 = 0;
+    uint32_t profile = 4, entropy = 1, qualityQ16 = 0, peak = 0;
+    uint32_t color[3] = {};
+    bool temporal = true, realtime = false, qualitySet = false;
+    uint32_t delay = 63, limitBytes = 0, limitSeconds = 0;
+    uint32_t baseFpsQ16 = 0, priorityQ16 = 32768;
+    bool efficient = false, allowOpenGop = false, allowReorder = false;
+    // The VPU's hierarchical P modes halve the base cadence per enhancement layer.
+    int enhancementLayers() const {
+        if (!baseFpsQ16) return 0;
+        for (int i = 0; i <= 3; ++i) {
+            const uint64_t rate = uint64_t(baseFpsQ16) << i;
+            if (rate <= fpsQ16 + 8ull && rate + 8 >= fpsQ16) return i;
+        }
+        return -1;
+    }
+    uint32_t clean[4] = {}, aspect[2] = {};
+    char colorName[3][40] = {};
+    uint32_t keyPeriod() const {
+        if (!temporal) return 1;
+        const uint32_t frames = uint32_t((uint64_t(durationQ16) * fpsQ16 + 32768) >> 32);
+        const uint32_t timeLimit = durationQ16 && !frames ? 1 : frames;
+        if (timeLimit && (!interval || timeLimit < interval)) return timeLimit;
+        return interval ? interval : 60;
+    }
+};
+int iris_media_configure_encoder(uint32_t session, const IrisEncodeOptions &options);
 #endif

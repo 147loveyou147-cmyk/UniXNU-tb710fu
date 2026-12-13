@@ -9,7 +9,7 @@
 //          HEVC). The guest registers each as "paravirtualized:<CMClassImplementationID>" (rating 400, above its software ones).
 //   +dec   a decoder instance (,cod the codec type, ,cid the ID): answered with ,err ,ver ,hin.
 //   dset dcop dsup   properties: taken; the supported list (dsup) names UsingHardwareAcceleratedVideoDecoder alone, which dcop
-//          answers true (esup/ecop: the encoder's, UsingHardwareAcceleratedVideoEncoder).
+//          answers true. For encoder properties see VtEncoderOptions.h.
 //   dsta   the session's format (,fds an ImageDescription with avcC or hvcC): a iris media session is opened, its OUTPUT queue set
 //          up and streaming; the guest is told the pixel buffers it should allocate (Dpba, 420v of the coded size) before the
 //          answer. What the device cannot decode (outside its frame sizes, not 4:2:0) is refused here, and VideoToolbox takes its
@@ -49,6 +49,7 @@
 #include <stdarg.h>
 #include "VtWire.h"
 #include "IrisMedia.h"
+#include "VtEncoderOptions.h"
 #include <pexpert/pexpert.h>
 
 using namespace vtwire;
@@ -336,6 +337,7 @@ struct Session {
     uint8_t uuid[16] = {};
     uint32_t codec = 0, width = 0, height = 0;
     bool encoder = false;
+    IrisEncodeOptions options;
     uint32_t nalLength = 4;
     bool tenBit = false;   // hvcC's bitDepthLumaMinus8 above 0: the pixel buffers asked for are x420
     // Temporal layers (hvcC's numTemporalLayers; 0 unknown, 1 none). The lock screen's aerials are five: TID 0-1 are 30 of the
@@ -1688,9 +1690,16 @@ bool describeToGuest(Session *s) {
     if (p && message) {
         const int atomKeys[1] = {p->string(hevcSession(s) ? "hvcC" : "avcC")};
         const int atomValues[1] = {p->data(record, recordSize)};
-        const int keys[2] = {p->string("FormatName"), p->string("SampleDescriptionExtensionAtoms")};
-        const int values[2] = {p->string(hevcSession(s) ? "HEVC" : "H.264"), p->dict(atomKeys, atomValues, 1)};
-        const int extensions = p->dict(keys, values, 2);
+        int keys[7] = {p->string("FormatName"), p->string("SampleDescriptionExtensionAtoms")};
+        int values[7] = {p->string(hevcSession(s) ? "HEVC" : "H.264"), p->dict(atomKeys, atomValues, 1)};
+        unsigned count = 2;
+        for (unsigned i = vtenc::Primaries; i < vtenc::Count; ++i) {
+            const int v = vtenc::get(*p, s->options, vtenc::Key(i), hevcSession(s));
+            if (v < 0) continue;
+            keys[count] = p->string(vtenc::fields[i].name);
+            values[count++] = v;
+        }
+        const int extensions = p->dict(keys, values, count);
         const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
         Writer w(message, 4096);
         w.header(cc("Efds"), FlagHostRequest, s->uuid, request);
@@ -1830,7 +1839,12 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
 // The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 (the lock held, released for the copy).
 bool feedFrame(Session *s) {
     unsigned index = OutputBuffers;
-    for (unsigned i = 0; i < OutputBuffers; ++i) if (!s->output[i].queued) { index = i; break; }
+    // Bound concurrent DMA submissions for background sessions. Real-time work
+    // can use the full input queue even with the efficiency preference set.
+    const auto &policy = s->options;
+    const unsigned slots = policy.realtime ? OutputBuffers : policy.efficient ? 1u :
+                           policy.priorityQ16 < 32768 ? 2u : OutputBuffers;
+    for (unsigned i = 0; i < slots; ++i) if (!s->output[i].queued) { index = i; break; }
     if (index == OutputBuffers) return false;
     Session::Frame *f = nullptr;
     for (unsigned i = s->frameTail; i != s->frameHead; ++i)
@@ -2044,6 +2058,10 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     if (!param(m, n, cc(",vdi"), size) || size.size < 8) return -12902;
     const uint32_t width = be32(size.value), height = be32(size.value + 4);
     if (!width || !height || (width & 1) || (height & 1)) return -12902;
+    const auto &o = s->options;
+    if (o.enhancementLayers() < 0 || (!o.temporal && o.enhancementLayers()) ||
+        uint64_t(o.clean[0]) + 2ull * o.clean[2] > width ||
+        uint64_t(o.clean[1]) + 2ull * o.clean[3] > height) return -12902;
     teardown(s);
     s->width = width;
     s->height = height;
@@ -2081,6 +2099,7 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
     r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
     if (r || request[0] < OutputBuffers) { failed(93, r ? r : int32_t(request[0])); return -12904; }
+    if (iris_media_configure_encoder(s->v4l2, s->options)) { teardown(s); return -12902; }
     for (unsigned i = 0; i < OutputBuffers; ++i)
         if (!mapBuffer(s, TypeOutputMplane, i, s->output[i])) return -12904;
     uint32_t captures[5] = {6, TypeCaptureMplane, MemoryUserPtr, 0, 0};
@@ -2129,7 +2148,8 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     IOLockUnlock(s->surfaceLock);
     if (!surface) { failed(97, int32_t(surfaces[0])); return -12902; }
     IOLockLock(s->lock);
-    if (s->frameHead - s->frameTail >= 64) { IOLockUnlock(s->lock); failed(98, 0); return -12911; }
+    const uint32_t maxPending = s->options.delay < 63 ? s->options.delay + 1 : 64;
+    if (s->frameHead - s->frameTail >= maxPending) { IOLockUnlock(s->lock); failed(98, 0); return -12911; }
     Session::Frame &f = s->frames[s->frameHead++ % 64];
     f.frame = frame;
     memcpy(f.uuid, uuid.value, 16);
@@ -2212,24 +2232,37 @@ void teardown(Session *s) {
     OSSafeReleaseNULL(s->holder);
 }
 
-// dsup/esup: the properties the codec has, by name, each {PropertyType, ReadWriteStatus} (as macOS's host lists its
-// hardware codecs'). VideoToolbox answers a property missing here itself (kVTPropertyNotSupportedErr) and sends no dcop/ecop
-// or dset/eset for it: only that the codec runs on hardware, which dcop/ecop answer, is listed.
-void supportedProperties(Client *c, const Header &h) {
+// esup and ecop share the same schema as eset/emul.
+void supportedProperties(Client *c, const Header &h, const Session *s) {
     Plist *p = new Plist();
-    uint8_t buffer[384];
-    if (!p) return;
-    const int typeKeys[2] = {p->string("PropertyType"), p->string("ReadWriteStatus")};
-    const int typeValues[2] = {p->string("Boolean"), p->string("ReadOnly")};
-    const int names[1] = {p->string(h.type == cc("dsup") ? "UsingHardwareAcceleratedVideoDecoder" : "UsingHardwareAcceleratedVideoEncoder")};
-    const int values[1] = {p->dict(typeKeys, typeValues, 2)};
-    const int supported = p->dict(names, values, 1);
-    Writer w(buffer, sizeof buffer);
-    w.header(h.type, FlagReply, h.uuid, h.request);
-    w.s32(cc(",err"), 0);
-    w.plist(cc(",sup"), *p, supported);
-    sendToGuest(c, w, buffer);
+    auto *buffer = static_cast<uint8_t *>(IOMallocZero(4096));
+    if (p && buffer) {
+        const bool enc = h.type == cc("esup");
+        const int keys[] = {p->string("PropertyType"), p->string("ReadWriteStatus")};
+        const int hw[] = {p->string("Boolean"), p->string("ReadOnly")};
+        int names[vtenc::Count + 1], values[vtenc::Count + 1];
+        names[0] = p->string(enc ? "UsingHardwareAcceleratedVideoEncoder" : "UsingHardwareAcceleratedVideoDecoder");
+        values[0] = p->dict(keys, hw, 2);
+        unsigned count = 1;
+        if (enc) {
+            const int rw = p->string("ReadWrite");
+            for (unsigned i = 0; i < vtenc::Count; ++i) {
+                if (i == vtenc::Entropy && s && hevcSession(s)) continue;
+                const int attrs[] = {p->string(vtenc::fields[i].type), rw};
+                names[count] = p->string(vtenc::fields[i].name);
+                values[count++] = p->dict(keys, attrs, 2);
+            }
+        }
+        const int supported = p->dict(names, values, count);
+        Writer w(buffer, 4096);
+        w.header(h.type, FlagReply, h.uuid, h.request);
+        w.s32(cc(",err"), 0);
+        w.plist(cc(",sup"), *p, supported);
+        if (w.ok()) sendToGuest(c, w, buffer);
+        else replyStatus(c,h,-12904);
+    } else replyStatus(c,h,-12904);
     delete p;
+    if (buffer) IOFree(buffer, 4096);
 }
 
 bool hevcOffered() {
@@ -2321,6 +2354,8 @@ void createDecoder(Client *c, const Header &h, const uint8_t *m, uint32_t n) {
     }
     s->codec = uint32_t(codec);
     s->encoder = h.type == cc("+enc");
+    s->options = IrisEncodeOptions{};
+    if (hevcSession(s)) s->options.profile = 0;
     Plist *p = new Plist();
     uint8_t buffer[256];
     if (p) {
@@ -2873,10 +2908,19 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     case cc("decs"): decoderList(c, h); break;
     case cc("encs"): encoderList(c, h); break;
     case cc("+enc"): createDecoder(c, h, m, n); break;
-    case cc("eset"): case cc("emul"): case cc("epfr"):
-        replyStatus(c, h, 0);
+    case cc("eset"): case cc("emul"):
+        replyStatus(c, h, !s || !s->encoder ? -12903 : s->open ? -12901 :
+                    vtenc::configure(s->options, hevcSession(s), h.type == cc("emul"), m, n));
         break;
-    case cc("esta"): replyStatus(c, h, s ? startEncoder(s, m, n) : -12903); break;
+    case cc("epfr"):
+        replyStatus(c, h, s && s->encoder && s->outputStreaming && s->captureStreaming ? 0 : -12903);
+        break;
+    case cc("esta"): {
+        const int status = s && s->encoder ? startEncoder(s, m, n) : -12903;
+        if (status && s && s->encoder && s->open && !s->workerRunning) teardown(s);
+        replyStatus(c, h, status);
+        break;
+    }
     case cc("efrm"): {
         const int error = s ? queueEncodeFrame(s, m, n, surfaces, surfaceCount) : -12903;
         uint8_t buffer[128];
@@ -2926,30 +2970,34 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     }
     case cc("dsup"): case cc("esup"):
-        supportedProperties(c, h);
+        supportedProperties(c, h, s);
         break;
     case cc("dcop"): case cc("ecop"): {
-        // Properties the session asks of the codec. The one it has is that it runs on hardware; anything else (an HEVC encoder
-        // session asks MVHEVCVideoLayerIDs, the layers of a multiview stream) is kVTPropertyNotSupportedErr, as a codec without it
-        // answers.
+        const bool enc = h.type == cc("ecop");
         Param key;
-        char name[96] = "";
-        if (param(m, n, cc(",key"), key)) plistString(key.value, key.size, name, sizeof name);
-        if (!strcmp(name, h.type == cc("dcop") ? "UsingHardwareAcceleratedVideoDecoder" : "UsingHardwareAcceleratedVideoEncoder")) {
-            Plist *p = new Plist();
-            uint8_t buffer[192];
-            if (p) {
-                const int yes = p->boolean(true);
-                Writer w(buffer, sizeof buffer);
-                w.header(h.type, FlagReply, h.uuid, h.request);
-                w.s32(cc(",err"), 0);
-                w.plist(cc(",val"), *p, yes);
-                sendToGuest(c, w, buffer);
-            }
-            delete p;
-        } else {
-            replyStatus(c, h, -12900);
+        Property prop;
+        char name[96];
+        if (!param(m, n, cc(",key"), key) || !prop.open(key.value,key.size) || !prop.text(name,sizeof name)) {
+            replyStatus(c,h,-12902);
+            break;
         }
+        Plist *p = new Plist();
+        if (!p) { replyStatus(c,h,-12904); break; }
+        int v = -1;
+        if (!strcmp(name, enc ? "UsingHardwareAcceleratedVideoEncoder" : "UsingHardwareAcceleratedVideoDecoder"))
+            v = p->boolean(true);
+        else if (enc && s && s->encoder)
+            v = vtenc::get(*p,s->options,vtenc::lookup(name,hevcSession(s)),hevcSession(s));
+        if (v >= 0) {
+            uint8_t buffer[512];
+            Writer w(buffer, sizeof buffer);
+            w.header(h.type, FlagReply, h.uuid, h.request);
+            w.s32(cc(",err"), 0);
+            w.plist(cc(",val"), *p, v);
+            if (w.ok()) sendToGuest(c,w,buffer);
+            else replyStatus(c,h,-12904);
+        } else replyStatus(c,h,-12900);
+        delete p;
         break;
     }
     case cc("dfrm"): {

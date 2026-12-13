@@ -547,3 +547,48 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemo
     IOLockUnlock(lock());
     return r;
 }
+
+// Called after both S_FMT operations and before mapping the input queue. No settings
+// become visible to a second session while this one is being configured.
+int iris_media_configure_encoder(uint32_t session, const IrisEncodeOptions &o) {
+    IOLockLock(lock());
+    Media *m = find(session);
+    int result = Einval;
+    if (m && m->opened && m->iris.encoder && !m->inputOn && !m->outputOn) {
+        auto &s = m->iris;
+        const bool avc = m->codec == QcomIrisCodecH264;
+        s.frame_rate_q16 = o.fpsQ16;
+        s.frame_rate = (o.fpsQ16 + 32768u) >> 16;
+        s.color_described = o.color[0] || o.color[1] || o.color[2];
+        s.color_primaries = o.color[0] ? o.color[0] : 2;
+        s.transfer = o.color[1] ? o.color[1] : 2;
+        s.matrix = o.color[2] ? o.color[2] : 2;
+        result = 0;
+        auto set = [&](qcom_iris_cap cap, uint32_t v) {
+            if (!result && qcom_iris_session_set_cap(&s, cap, v)) result = Einval;
+        };
+        set(avc ? QcomIrisCapProfileH264 : QcomIrisCapProfileHevc, o.profile);
+        if (avc) set(QcomIrisCapEntropyMode, o.profile <= 1 ? 0 : o.entropy);
+        set(QcomIrisCapGopSize, o.keyPeriod() - 1);
+        set(QcomIrisCapBFrame, 0); // transport emits samples in presentation order
+        const int layers = o.enhancementLayers();
+        if (layers < 0 || (layers && !o.temporal)) result = Einval;
+        else if (layers) {
+            set(QcomIrisCapLayerEnable, 1);
+            set(avc ? QcomIrisCapLayerTypeH264 : QcomIrisCapLayerTypeHevc, 1);
+            set(avc ? QcomIrisCapLayerCountH264 : QcomIrisCapLayerCountHevc, uint32_t(layers));
+        }
+        set(QcomIrisCapBitrateMode, o.peak || o.realtime ? QcomIrisBitrateModeCbr : QcomIrisBitrateModeVbr);
+        uint32_t rate = o.bitrate;
+        if (o.peak && rate > o.peak) rate = o.peak;
+        set(QcomIrisCapBitrate, rate);
+        if (o.peak) set(QcomIrisCapBitratePeak, o.peak);
+        if (o.qualitySet) {
+            const uint32_t qp = 51u - ((o.qualityQ16 * 50u + 32768u) >> 16);
+            set(avc ? QcomIrisCapIFrameQpH264 : QcomIrisCapIFrameQpHevc, qp);
+            set(avc ? QcomIrisCapPFrameQpH264 : QcomIrisCapPFrameQpHevc, qp);
+        }
+    }
+    IOLockUnlock(lock());
+    return result;
+}

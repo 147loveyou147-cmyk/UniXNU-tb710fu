@@ -341,14 +341,19 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
     default: return 0;
     }
 }
-/* the loop of iris_set_properties after the config params: every capability with a setter, errors ignored as there */
-static void apply_caps(struct qcom_iris_session *s)
+/* Optional defaults can be inapplicable to this codec. Explicit encoder
+ * controls must reach the firmware before we report a successful start. */
+static int apply_caps(struct qcom_iris_session *s)
 {
     for (unsigned id = 1; id < QcomIrisCapMax; ++id) {
         /* The output order is the firmware's own unless the client asked: nothing is sent for a session that did not. */
         if (id == QcomIrisCapOutputOrder && !client_set(s, QcomIrisCapOutputOrder)) continue;
-        if (s->caps[id].valid && s->caps[id].setter) (void)apply_setter(s, (enum qcom_iris_cap)id);
+        if (!s->caps[id].valid || !s->caps[id].setter) continue;
+        const enum qcom_iris_cap cap = (enum qcom_iris_cap)id;
+        const int rc = apply_setter(s, cap);
+        if (rc && s->encoder && client_set(s, cap)) return rc;
     }
+    return 0;
 }
 
 void qcom_iris_session_init(struct qcom_iris_session *s, const struct qcom_iris_session_ops *ops, uint32_t *header_id,
@@ -636,7 +641,8 @@ static int config_param(struct qcom_iris_session *s, uint32_t type, bool input)
         return property(s, type, port, HFI_PAYLOAD_64_PACKED, payload, 8);
     }
     case HFI_PROP_UBWC_STRIDE_SCANLINE: return 0;   /* AV1 only */
-    case HFI_PROP_FRAME_RATE: return property_u32(s, type, port_of(s, false), HFI_PAYLOAD_Q16, s->frame_rate << 16);
+    case HFI_PROP_FRAME_RATE: return property_u32(s, type, port_of(s, false), HFI_PAYLOAD_Q16,
+                                                  s->frame_rate_q16 ? s->frame_rate_q16 : s->frame_rate << 16);
     default: return 0;
     }
 }
@@ -680,8 +686,7 @@ static int set_properties(struct qcom_iris_session *s, bool input)
 {
     const int r = config_params(s, input);
     if (r) return r;
-    apply_caps(s);
-    return 0;
+    return apply_caps(s);
 }
 
 /* iris_hfi_gen2_subscribe_change_param (decoder only) */

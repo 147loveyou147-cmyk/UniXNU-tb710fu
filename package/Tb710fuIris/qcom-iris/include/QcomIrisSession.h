@@ -127,7 +127,7 @@ struct qcom_iris_session {
     uint32_t src_width, src_height, dst_width, dst_height;
     uint32_t crop_left, crop_top, crop_width, crop_height;
     uint32_t enc_raw_width, enc_raw_height, enc_stride, enc_scanline;
-    uint32_t frame_rate, operating_rate;
+    uint32_t frame_rate, operating_rate, frame_rate_q16;
     uint32_t color_primaries, transfer, matrix, full_range;   /* HFI values; 0 reserved: none given */
     bool color_described;
     struct qcom_iris_cap_value caps[QcomIrisCapMax];

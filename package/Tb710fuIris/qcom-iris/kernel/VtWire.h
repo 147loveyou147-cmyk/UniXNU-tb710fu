@@ -133,11 +133,19 @@ inline bool plistString(const uint8_t *p, uint32_t n, char *out, uint32_t outSiz
 // the top one. Integers are written as 8 bytes, object references as 1 byte (at most 255 objects).
 class Plist {
 public:
-    enum Kind : uint8_t { False, True, Integer, String, Data, Array, Dict };
+    enum Kind : uint8_t { False, True, Integer, String, Data, Array, Dict, Real };
     static constexpr int MaxNodes = 160, MaxKids = 320;
 
     int boolean(bool v) { return add(v ? True : False); }
     int integer(int64_t v) { int n = add(Integer); if (n >= 0) nodes[n].value = v; return n; }
+    int fixed(uint32_t q) {
+        if (!(q & 65535)) return integer(q >> 16);
+        const int bit = 31 - __builtin_clz(q);
+        const int n = add(Real);
+        if (n >= 0) nodes[n].value = (int64_t(1023 + bit - 16) << 52) |
+                                     (int64_t(q ^ (1u << bit)) << (52 - bit));
+        return n;
+    }
     int string(const char *s) { int n = add(String); if (n >= 0) { nodes[n].bytes = reinterpret_cast<const uint8_t *>(s); nodes[n].length = uint32_t(strlen(s)); } return n; }
     int data(const uint8_t *d, uint32_t length) { int n = add(Data); if (n >= 0) { nodes[n].bytes = d; nodes[n].length = length; } return n; }
     int array(const int *items, uint32_t count) {
@@ -178,6 +186,7 @@ public:
             case False: byte(0x08); break;
             case True: byte(0x09); break;
             case Integer: { uint8_t v[8]; put64(v, uint64_t(node.value)); byte(0x13); put(v, 8); break; }
+            case Real: { uint8_t v[8]; put64(v, uint64_t(node.value)); byte(0x23); put(v, 8); break; }
             case String: marker(0x50, node.length); put(node.bytes, node.length); break;
             case Data: marker(0x40, node.length); put(node.bytes, node.length); break;
             case Array:
