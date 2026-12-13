@@ -347,7 +347,9 @@ struct Session {
     int64_t lastInputUs = INT64_MIN, minStepUs = INT64_MAX;   // the frame period, the least step between two inputs' times
     unsigned steps = 0;
     bool skipLogged = false;
-    uint8_t parameterSets[512] = {};
+    // hvcC may carry prefix SEI (including encoder settings) alongside
+    // VPS/SPS/PPS. Preserve those NALs in the initial Annex B packet.
+    uint8_t parameterSets[4096] = {};
     uint32_t parameterSetsSize = 0;
     bool parametersSent = false;
 
