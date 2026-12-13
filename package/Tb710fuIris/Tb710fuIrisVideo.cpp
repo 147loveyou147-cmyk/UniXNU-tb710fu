@@ -664,6 +664,7 @@ bool startPlatform()
             return false;
         }
         bzero(memory->getBytesNoCopy(), region);
+        memory->performOperation(kIOMemoryIncoherentIOFlush, 0, region);
         uint32_t iova = 0;
         const int rc = mapPrepared(memory, 0, region, 1u << 20, &iova);
         if (rc) { memory->complete(); memory->release(); fail(StQueues, rc); return false; }
@@ -732,6 +733,7 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b)
     if (!memory) return -ENOMEM;
     if (memory->prepare() != kIOReturnSuccess) { memory->release(); return -ENOMEM; }
     bzero(memory->getBytesNoCopy(), (size_t)bytes);
+    memory->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
     uint32_t iova = 0;
     const int rc = mapPrepared(memory, 0, bytes, 4096, &iova);
     if (rc) { memory->complete(); memory->release(); return rc; }

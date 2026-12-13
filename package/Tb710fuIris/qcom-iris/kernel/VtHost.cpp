@@ -923,6 +923,7 @@ void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
                 row(surface + to.plane[1].offset + y * to.plane[1].bytesPerRow, chroma + uint64_t(y) * s->captureStride, width,
                     to.plane[1].bytesPerRow);
         }
+        memory->performOperation(kIOMemoryIncoherentIOFlush, 0, to.size);
     }
     OSSafeReleaseNULL(map);
     memory->complete();
