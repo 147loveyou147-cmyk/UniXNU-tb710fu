@@ -1647,20 +1647,35 @@ static void cameraWorker(void *arg, wait_result_t)
     thread_terminate(current_thread());
 }
 
+static void cameraDmaReserveWorker(void *, wait_result_t)
+{
+    thread_set_thread_name(current_thread(), "tb710fu-cam-dma");
+    IOSleep(3000);
+    if (!gCam.lock) {
+        gCam.lock = IOLockAlloc();
+    }
+    if (gCam.lock) {
+        IOLockLock(gCam.lock);
+        (void)allocDmaBuffer();
+        IOLockUnlock(gCam.lock);
+    }
+    thread_terminate(current_thread());
+}
+
 static int startCameraWorker(bool bootDelay)
 {
     uint32_t expected = 0;
     if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return 0;
-    gCam.lock = IOLockAlloc();
+    if (!gCam.lock) {
+        gCam.lock = IOLockAlloc();
+    }
     if (!gCam.lock) {
         __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
         return ENOMEM;
     }
     thread_t thr = nullptr;
     if (kernel_thread_start(cameraWorker, bootDelay ? (void *)1 : nullptr, &thr) != KERN_SUCCESS) {
-        IOLockFree(gCam.lock);
-        gCam.lock = nullptr;
         __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
         return EAGAIN;
     }
@@ -1672,10 +1687,20 @@ static int startCameraWorker(bool bootDelay)
 
 extern "C" void tb710fu_camera_start(void)
 {
+    if (!gCam.lock) {
+        gCam.lock = IOLockAlloc();
+    }
     unsigned enabled = 0;
-    if (!PE_parse_boot_argn("tb710fu-cam", &enabled, sizeof(enabled)) || !enabled)
+    if (PE_parse_boot_argn("tb710fu-cam", &enabled, sizeof(enabled)) && enabled) {
+        (void)startCameraWorker(true);
         return;
-    (void)startCameraWorker(true);
+    }
+    // Pre-reserve contiguous ping-pong DMA buffers while RAM is unfragmented
+    // without touching camera clocks/SMMU/RPMh, so runtime kern.tb710fu_cam_enable=1
+    // can capture frames cleanly at any point after boot.
+    thread_t thr = nullptr;
+    if (kernel_thread_start(cameraDmaReserveWorker, nullptr, &thr) == KERN_SUCCESS)
+        thread_deallocate(thr);
 }
 
 extern "C" int tb710fu_camera_enable(void)

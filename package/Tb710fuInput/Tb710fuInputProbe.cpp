@@ -396,8 +396,25 @@ bool is_kernel_pointer(const void *pointer)
     return value >= (uintptr_t)0xfffff00000000000ULL && value != (uintptr_t)~0ULL;
 }
 
+/* IOHIDDevice vtable slots verified against tb710fu_hid_slot_diversity[] via
+ * clang ptrauth_string_discriminator: 278=_ZNK11IOHIDDevice17newVendorIDNumberEv
+ * (0x4897), 279=_ZNK11IOHIDDevice18newProductIDNumberEv (0x01c8),
+ * 286=_ZN11IOHIDDevice9getReportEP18IOMemoryDescriptor15IOHIDReportTypej (0x9296),
+ * 287=_ZN11IOHIDDevice9setReportEP18IOMemoryDescriptor15IOHIDReportTypej (0xad83). */
+constexpr unsigned kHidSlotNewVendorId  = 278u;
+constexpr unsigned kHidSlotNewProductId = 279u;
+constexpr unsigned kHidSlotGetReport    = 286u;
+constexpr unsigned kHidSlotSetReport    = 287u;
+
+uint32_t gAlsLastMlux = 50000u;
+uint32_t gAlsReportIntervalMs = 200u;
+
 IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out);
 const OSMetaClass *hid_get_meta_class(const void *self);
+OSNumber *hid_new_vendor_id_number(const void *self);
+OSNumber *hid_new_product_id_number(const void *self);
+IOReturn hid_get_report(const void *self, IOMemoryDescriptor *report, uint32_t reportType, uint32_t options);
+IOReturn hid_set_report(const void *self, IOMemoryDescriptor *report, uint32_t reportType, uint32_t options);
 
 /* Defined further down with the rest of the family plumbing; the runtime
  * metaclass needs both before then. */
@@ -441,6 +458,12 @@ bool adopt_vtable(::IOService *device, uint64_t *table, HidDeviceKind kind)
      * newReportDescriptor with the implementation for this probe. */
     install_hid_override(table, TB710FU_HID_SLOT_GET_META_CLASS, (void *)&hid_get_meta_class);
     install_hid_override(table, TB710FU_HID_SLOT_NEW_REPORT_DESC, (void *)&hid_new_report_descriptor);
+    install_hid_override(table, kHidSlotNewVendorId, (void *)&hid_new_vendor_id_number);
+    install_hid_override(table, kHidSlotNewProductId, (void *)&hid_new_product_id_number);
+    if (kind == kHidAls) {
+        install_hid_override(table, kHidSlotGetReport, (void *)&hid_get_report);
+        install_hid_override(table, kHidSlotSetReport, (void *)&hid_set_report);
+    }
     {
         void *vptr = ptrauth_sign_unauthenticated(
             (void *)table, ptrauth_key_cxx_vtable_pointer,
@@ -510,9 +533,11 @@ const uint8_t kKeyboardReportDescriptor[] = {
     0xC0u         /* End Collection */
 };
 
-/* USB HID Sensor Page (0x20) Ambient Light (0x41): 32-bit unsigned Illuminance
- * (0x04D1) with Unit Exponent -3 (milli-lux -> lux). Matches AppleHIDALSService
- * (AppleUSBALSService + AppleHIDALS.plugin) for CoreBrightness native auto-brightness. */
+/* USB HID Sensor Page (0x20) Ambient Light (0x41):
+ * - Input (4 bytes): 32-bit unsigned Illuminance (0x04D1), Unit Exponent -3 (mlux -> lux).
+ * - Feature (5 bytes): Connection Type PC Integrated (0x0830 = 1 -> Built-In) +
+ *   Report Interval (0x030E, 32-bit ms) so AppleHIDALS.plugin marks Built-In=1
+ *   and CoreBrightness CBAutoBrightnessModuleSKL enables native auto-brightness. */
 const uint8_t kAlsReportDescriptor[] = {
     0x05u, 0x20u,                   /* Usage Page (Sensor) */
     0x09u, 0x41u,                   /* Usage (Light: Ambient Light) */
@@ -524,6 +549,19 @@ const uint8_t kAlsReportDescriptor[] = {
     0x75u, 0x20u,                   /*   Report Size (32) */
     0x95u, 0x01u,                   /*   Report Count (1) */
     0x81u, 0x02u,                   /*   Input (Data, Var, Abs) */
+    0x0Au, 0x30u, 0x08u,            /*   Usage (Connection Type: PC Integrated) */
+    0x15u, 0x00u,                   /*   Logical Minimum (0) */
+    0x25u, 0x01u,                   /*   Logical Maximum (1) */
+    0x55u, 0x00u,                   /*   Unit Exponent (0) */
+    0x75u, 0x08u,                   /*   Report Size (8) */
+    0x95u, 0x01u,                   /*   Report Count (1) */
+    0xB1u, 0x02u,                   /*   Feature (Data, Var, Abs) */
+    0x0Au, 0x0Eu, 0x03u,            /*   Usage (Property: Report Interval) */
+    0x15u, 0x00u,                   /*   Logical Minimum (0) */
+    0x27u, 0xFFu, 0xFFu, 0x00u, 0x00u, /* Logical Maximum (65535 ms) */
+    0x75u, 0x20u,                   /*   Report Size (32) */
+    0x95u, 0x01u,                   /*   Report Count (1) */
+    0xB1u, 0x02u,                   /*   Feature (Data, Var, Abs) */
     0xC0u                           /* End Collection */
 };
 
@@ -576,6 +614,80 @@ IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out)
     }
     *out = IOBufferMemoryDescriptor::withBytes(descriptor, length, kIODirectionNone);
     return *out ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+OSNumber *hid_new_vendor_id_number(const void *self)
+{
+    uint32_t vid = 0x17EFu;
+    if ((const void *)self == (const void *)gAlsDevice) {
+        vid = 0x05ACu;
+    }
+    return OSNumber::withNumber(vid, 32);
+}
+
+IOReturn hid_get_report(const void *self, IOMemoryDescriptor *report, uint32_t reportType, uint32_t options)
+{
+    (void)options;
+    if ((const void *)self != (const void *)gAlsDevice) return kIOReturnUnsupported;
+    if (!report) return kIOReturnBadArgument;
+    if (reportType == 2u /* kIOHIDReportTypeFeature */) {
+        const uint32_t iv = __atomic_load_n(&gAlsReportIntervalMs, __ATOMIC_ACQUIRE);
+        const uint8_t feat[5] = {
+            1u, /* Connection Type: PC Integrated (0x0830) -> Built-In = true */
+            (uint8_t)(iv & 0xffu),
+            (uint8_t)((iv >> 8) & 0xffu),
+            (uint8_t)((iv >> 16) & 0xffu),
+            (uint8_t)((iv >> 24) & 0xffu),
+        };
+        const IOByteCount n = report->getLength() < sizeof(feat) ? report->getLength() : sizeof(feat);
+        return report->writeBytes(0, feat, n) == n ? kIOReturnSuccess : kIOReturnNoSpace;
+    }
+    if (reportType == 0u /* kIOHIDReportTypeInput */) {
+        const uint32_t mlux = __atomic_load_n(&gAlsLastMlux, __ATOMIC_ACQUIRE);
+        const uint8_t pkt[4] = {
+            (uint8_t)(mlux & 0xffu),
+            (uint8_t)((mlux >> 8) & 0xffu),
+            (uint8_t)((mlux >> 16) & 0xffu),
+            (uint8_t)((mlux >> 24) & 0xffu),
+        };
+        const IOByteCount n = report->getLength() < sizeof(pkt) ? report->getLength() : sizeof(pkt);
+        return report->writeBytes(0, pkt, n) == n ? kIOReturnSuccess : kIOReturnNoSpace;
+    }
+    return kIOReturnUnsupported;
+}
+
+IOReturn hid_set_report(const void *self, IOMemoryDescriptor *report, uint32_t reportType, uint32_t options)
+{
+    (void)options;
+    if ((const void *)self != (const void *)gAlsDevice) return kIOReturnUnsupported;
+    if (report && reportType == 2u /* kIOHIDReportTypeFeature */ && report->getLength() >= 5u) {
+        uint8_t feat[5] = {};
+        if (report->readBytes(0, feat, sizeof(feat)) == sizeof(feat)) {
+            const uint32_t iv = (uint32_t)feat[1] | ((uint32_t)feat[2] << 8) |
+                                ((uint32_t)feat[3] << 16) | ((uint32_t)feat[4] << 24);
+            if (iv > 0u) __atomic_store_n(&gAlsReportIntervalMs, iv, __ATOMIC_RELEASE);
+        }
+    }
+    return kIOReturnSuccess;
+}
+
+OSNumber *hid_new_product_id_number(const void *self)
+{
+    uint32_t pid = 0x0001u;
+    if ((const void *)self == (const void *)gTouchDevice) {
+        pid = 0x0001u;
+    } else if ((const void *)self == (const void *)gKeysDevice) {
+        pid = 0x0002u;
+    } else if ((const void *)self == (const void *)gPointerDevice) {
+        pid = 0x0003u;
+    } else if ((const void *)self == (const void *)gKeyboardDevice) {
+        pid = 0x0004u;
+    } else if ((const void *)self == (const void *)gAlsDevice) {
+        pid = 0x8262u;
+    } else if ((const void *)self == (const void *)gAccelDevice) {
+        pid = 0x0006u;
+    }
+    return OSNumber::withNumber(pid, 32);
 }
 
 /* ---- HID device construction ---- */
@@ -716,15 +828,13 @@ const OSMetaClass *ensure_hid_metaclass()
     device->setProperty("Transport",
                         kind == kHidKeys ? "SPMI"
                         : (kind == kHidAls || kind == kHidAccel) ? "ADSP" : "SPI");
-    if (kind == kHidTouch || kind == kHidAls) {
+    if (kind == kHidTouch) {
         char uuid[37];
         compute_display_container_uuid(uuid);
         device->setProperty("kUSBContainerID", uuid);
         device->setProperty("displayUUID", uuid);
         device->setProperty("DisplayIntegrated", kOSBooleanTrue);
-        if (kind == kHidTouch) {
-            device->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
-        }
+        device->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
     }
     device->setProperty("PrimaryUsagePage", usage_page, 32);
     device->setProperty("PrimaryUsage", usage, 32);
@@ -1971,9 +2081,10 @@ extern "C" bool tb710fu_hid_als_ready(void)
 
 extern "C" void tb710fu_hid_als_report(uint32_t milli_lux)
 {
+    if (milli_lux > 100000000u) milli_lux = 100000000u;
+    __atomic_store_n(&gAlsLastMlux, milli_lux, __ATOMIC_RELEASE);
     if (!__atomic_load_n(&gAlsReady, __ATOMIC_ACQUIRE) || !gAlsDevice || !gAlsReport || !gBuf)
         return;
-    if (milli_lux > 100000000u) milli_lux = 100000000u;
     uint8_t pkt[4] = {
         (uint8_t)(milli_lux & 0xffu),
         (uint8_t)((milli_lux >> 8) & 0xffu),

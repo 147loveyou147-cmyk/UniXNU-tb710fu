@@ -12,6 +12,7 @@ import types
 EXTRA_ROOTS = (
     "com.apple.driver.AppleCredentialManager",
     "com.apple.driver.FairPlayIOKit",
+    "com.apple.driver.AppleHIDALSService",
     "!com.apple.driver.AppleSEPManager",
     "!com.apple.driver.IOSlaveProcessor",
 )
