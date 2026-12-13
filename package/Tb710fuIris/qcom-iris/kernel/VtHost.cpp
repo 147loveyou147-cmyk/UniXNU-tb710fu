@@ -2051,20 +2051,29 @@ void encoderPixelBufferAttributes(Session *s) {
     delete p;
 }
 
-// esta: the encoder's iris media session, both queues streaming.
+// VideoToolbox sends esta during creation, before VTSessionSetProperty.
+// Negotiate the pool now and commit firmware controls at prepare/first frame.
 int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     if (!VtEncoder) return -12906;
     Param size;
     if (!param(m, n, cc(",vdi"), size) || size.size < 8) return -12902;
     const uint32_t width = be32(size.value), height = be32(size.value + 4);
     if (!width || !height || (width & 1) || (height & 1)) return -12902;
+    teardown(s);
+    s->width = width;
+    s->height = height;
+    encoderPixelBufferAttributes(s);
+    return 0;
+}
+
+int prepareEncoder(Session *s) {
+    if (!s || !s->encoder || !s->width || !s->height) return -12903;
+    if (s->open) return s->outputStreaming && s->captureStreaming && s->workerRunning ? 0 : -12903;
+    const uint32_t width = s->width, height = s->height;
     const auto &o = s->options;
     if (o.enhancementLayers() < 0 || (!o.temporal && o.enhancementLayers()) ||
         uint64_t(o.clean[0]) + 2ull * o.clean[2] > width ||
         uint64_t(o.clean[1]) + 2ull * o.clean[3] > height) return -12902;
-    teardown(s);
-    s->width = width;
-    s->height = height;
     s->spsSize = s->ppsSize = s->vpsSize = 0;
     s->describedToGuest = false;
     s->frameHead = s->frameTail = 0;
@@ -2122,9 +2131,14 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     s->workerRunning = true;
     if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return -12904; }
     thread_deallocate(s->worker);
-    encoderPixelBufferAttributes(s);
     trace("encoder session %u %ux%u %c%c%c%c", s->v4l2, width, height, s->codec >> 24, s->codec >> 16, s->codec >> 8, s->codec);
     return 0;
+}
+
+int ensureEncoder(Session *s) {
+    const int status = prepareEncoder(s);
+    if (status && s && s->encoder && s->open && !s->workerRunning) teardown(s);
+    return status;
 }
 
 // efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker.
@@ -2543,6 +2557,11 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     if (d.codec != cc("avc1") && d.codec != cc("hvc1") && d.codec != cc("hev1")) return -12906;
     if (d.codec != cc("avc1") && !hevcOffered()) return -12906;   // not listed: VideoToolbox decodes it itself
     if (!decodableFormat(d)) return -12910;   // kVTVideoDecoderUnsupportedDataFormatErr
+    // Cropped HEVC pictures with partial 8-line blocks exhibit stale reference
+    // rows on Iris. Decline before allocating queues so VT can select software.
+    if (d.codec != cc("avc1") && (d.height & 7u)) return -12910;
+    // Large bitstream queues can exhaust the shared IOVA pool during login.
+    if (uint64_t(d.width) * d.height > 4096ull * 2176) return -12910;
     if (!parameterSets(s, d)) return -12909;
     teardown(s);
     s->lastInputAt = mach_absolute_time();
@@ -2913,7 +2932,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
                     vtenc::configure(s->options, hevcSession(s), h.type == cc("emul"), m, n));
         break;
     case cc("epfr"):
-        replyStatus(c, h, s && s->encoder && s->outputStreaming && s->captureStreaming ? 0 : -12903);
+        replyStatus(c, h, ensureEncoder(s));
         break;
     case cc("esta"): {
         const int status = s && s->encoder ? startEncoder(s, m, n) : -12903;
@@ -2922,7 +2941,8 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     }
     case cc("efrm"): {
-        const int error = s ? queueEncodeFrame(s, m, n, surfaces, surfaceCount) : -12903;
+        const int ready = ensureEncoder(s);
+        const int error = ready ? ready : queueEncodeFrame(s, m, n, surfaces, surfaceCount);
         uint8_t buffer[128];
         Writer w(buffer, sizeof buffer);
         w.header(h.type, FlagReply, h.uuid, h.request);
