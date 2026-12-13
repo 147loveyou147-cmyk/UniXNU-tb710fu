@@ -135,7 +135,7 @@ kernel_args = [
   "kt_fixed_zones=120",
   "-no_slto_panic",
   "use_contiguous_hint=0",
-  "vm_compression_limit=524288",
+  "vm_compression_limit=1572864",
   "native-source-storage=1",
   "native-ufs-root=1",
   "tb710fu-cdc=1",
