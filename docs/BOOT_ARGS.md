@@ -51,6 +51,7 @@ tb710fu-touch=3 tb710fu-keys=1
 | `-v serial=3 debug=0x14e` | — | Verbose kernel log and serial output routed through `tb710fu-cdc=1` (`COM5`). |
 | `tb710fu-cdc=1` | `1` | Enables the DWC3 USB CDC ACM serial console (`COM5`). Interactive commands: `disp`, `reboot`, `edl`. Always open `COM5` with `DtrEnable=true` and `RtsEnable=true`. |
 | `native-source-storage=1 native-ufs-root=1` | `1` | Enables native Qcom UFS storage and mounts the APFS root container from `tb710fu-root-partition=unixnu`. |
+| `tb710fu-data-partition=<GPT name>` | Unset | Defaults to the root partition. A distinct name selects a separate non-overlapping partition for persistent Data, logs and exports. This selects an existing layout and does not migrate data. |
 | `sheng-data-persist=2 data-persist=2` | `2` | Mounts the persistent APFS Data volume on UFS without wiping it. Pass `data-reset=1` **only** when intentionally re-initializing Data from `data.dbr`. |
 
 > **`data-reset=1` must never stay in a package that ships to the device.**
