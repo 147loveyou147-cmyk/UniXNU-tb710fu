@@ -1647,7 +1647,7 @@ static void cameraWorker(void *arg, wait_result_t)
     thread_terminate(current_thread());
 }
 
-static void cameraDmaReserveWorker(void *, wait_result_t)
+static void cameraDmaReserveWorker(void *arg, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "tb710fu-cam-dma");
     IOSleep(3000);
@@ -1658,6 +1658,15 @@ static void cameraDmaReserveWorker(void *, wait_result_t)
         IOLockLock(gCam.lock);
         (void)allocDmaBuffer();
         IOLockUnlock(gCam.lock);
+    }
+    // Wait for Iris33 boot bring-up to settle before probing camera CCI/SMMU + UVC
+    if (arg != nullptr) {
+        IOSleep(15000);
+        uint32_t expected = 0;
+        if (__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            (void)bringUpSubsysForProbe();
+            tb710fu_uvc_start();
+        }
     }
     thread_terminate(current_thread());
 }
@@ -1690,16 +1699,13 @@ extern "C" void tb710fu_camera_start(void)
     if (!gCam.lock) {
         gCam.lock = IOLockAlloc();
     }
-    unsigned enabled = 0;
-    if (PE_parse_boot_argn("tb710fu-cam", &enabled, sizeof(enabled)) && enabled) {
-        (void)startCameraWorker(true);
-        return;
-    }
-    // Pre-reserve contiguous ping-pong DMA buffers while RAM is unfragmented
-    // without touching camera clocks/SMMU/RPMh, so runtime kern.tb710fu_cam_enable=1
-    // can capture frames cleanly at any point after boot.
+    unsigned enabled = 1;
+    (void)PE_parse_boot_argn("tb710fu-cam", &enabled, sizeof(enabled));
+    // Pre-reserve contiguous 2x6 MiB ping-pong DMA buffers at +3s while RAM is
+    // unfragmented; if enabled (default 1; pass tb710fu-cam=0 to keep idle),
+    // bring up camera CCI/SMMU + Virtual UVC at +18s after Iris33 settles.
     thread_t thr = nullptr;
-    if (kernel_thread_start(cameraDmaReserveWorker, nullptr, &thr) == KERN_SUCCESS)
+    if (kernel_thread_start(cameraDmaReserveWorker, enabled ? (void *)1 : nullptr, &thr) == KERN_SUCCESS)
         thread_deallocate(thr);
 }
 
