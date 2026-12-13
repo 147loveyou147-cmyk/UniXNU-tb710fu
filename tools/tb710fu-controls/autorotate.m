@@ -65,23 +65,29 @@ static void syncAutoBrightness(void) {
     }
 }
 
-static int readSensorOrientation(void) {
-    int deg = -1;
-    size_t sz = sizeof(deg);
-    if (sysctlbyname("kern.tb710fu_orientation", &deg, &sz, NULL, 0) != 0)
-        return -1;
-    return deg;
-}
-
-// TB710FU IMU: normal upright landscape (macOS 0 deg) has +X down -> sensor orient=90.
-static int mapSensorToDisplayRotation(int sensorDeg) {
-    switch (sensorDeg) {
-        case 90:  return 0;
-        case 0:   return 90;
-        case 270: return 180;
-        case 180: return 270;
-        default:  return -1;
+static int readGravityTargetRotation(void) {
+    char buf[64] = {0};
+    size_t sz = sizeof(buf) - 1;
+    if (sysctlbyname("kern.tb710fu_gravity", buf, &sz, NULL, 0) != 0) {
+        sz = sizeof(buf) - 1;
+        if (sysctlbyname("kern.tb710fu_accel", buf, &sz, NULL, 0) != 0)
+            return -1;
     }
+    int x = 0, y = 0, z = 0;
+    if (sscanf(buf, "%d,%d,%d", &x, &y, &z) != 3) return -1;
+    int ax = x < 0 ? -x : x;
+    int ay = y < 0 ? -y : y;
+    int az = z < 0 ? -z : z;
+    // Ignore flat/nearly-flat desk poses so the screen never rotates unexpectedly.
+    if (az > 7500) return -1;
+    // TB710FU IMU: upright landscape (0 deg) has +X down (~+9800).
+    if (ax > 6500 && ay < 4000) {
+        return (x > 0) ? 0 : 180;
+    }
+    if (ay > 6500 && ax < 4000) {
+        return (y > 0) ? 90 : 270;
+    }
+    return -1;
 }
 
 static void applyDisplayRotation(int targetDeg) {
@@ -89,13 +95,11 @@ static void applyDisplayRotation(int targetDeg) {
     int curDeg = (int)llround(CGDisplayRotation(did));
     if (curDeg == targetDeg) return;
 
-    static id mpMgr = nil;
-    if (!mpMgr) {
-        NSBundle *mp = [NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/MonitorPanel.framework"];
-        [mp load];
-        Class mgrCls = NSClassFromString(@"MPDisplayMgr");
-        if (mgrCls) mpMgr = [[mgrCls alloc] init];
-    }
+    NSBundle *mp = [NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/MonitorPanel.framework"];
+    [mp load];
+    Class mgrCls = NSClassFromString(@"MPDisplayMgr");
+    if (!mgrCls) return;
+    id mpMgr = [[mgrCls alloc] init];
     if (!mpMgr) return;
     NSArray *displays = [mpMgr performSelector:@selector(displays)];
     id d = displays.firstObject;
@@ -111,37 +115,42 @@ int main(void) {
         initDisplayServices();
         syncAutoBrightness();
 
-        int lastCandidate = -1;
-        int stableCount = 0;
+        __block int lastCandidate = -1;
+        __block int stableCount = 0;
+        __block CFAbsoluteTime lastRotateAt = 0;
         int notifyToken = 0;
         notify_register_check(kNotifyName, &notifyToken);
         NSLog(@"tb710fu-autorotate: started (rot=%d als=%d)",
               readFlag(kRotPath, 0), readFlag(kAlsPath, 1));
-        for (;;) {
+
+        // Pump NSRunLoop so SkyLight/CoreGraphics display notifications keep CGDisplayRotation fresh.
+        [NSTimer scheduledTimerWithTimeInterval:0.30 repeats:YES block:^(NSTimer * _Nonnull t) {
+            (void)t;
             @autoreleasepool {
                 syncAutoBrightness();
                 if (!readFlag(kRotPath, 0)) {
                     lastCandidate = -1;
                     stableCount = 0;
-                    usleep(250000);
-                    continue;
+                    return;
                 }
-                int sdeg = readSensorOrientation();
-                int target = mapSensorToDisplayRotation(sdeg);
+                CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+                if (now - lastRotateAt < 2.0) return;
+                int target = readGravityTargetRotation();
                 if (target >= 0) {
                     if (target == lastCandidate) {
                         stableCount++;
-                        if (stableCount == 2) {
+                        if (stableCount == 3) {
                             applyDisplayRotation(target);
+                            lastRotateAt = CFAbsoluteTimeGetCurrent();
                         }
                     } else {
                         lastCandidate = target;
                         stableCount = 1;
                     }
                 }
-                usleep(250000);
             }
-        }
+        }];
+        [[NSRunLoop currentRunLoop] run];
     }
     return 0;
 }
