@@ -5,6 +5,7 @@
 
 ## Gemini 接手 · 2026-12-10
 
+- **USB3 5 Gbps OTG Host & Instant Auto-Mount (`3b791c1`, `6c782e5`) — HARDWARE VERIFIED (2026-12-13)**: Enabled SM8650 QMP USB3 PHY (165 DTB settings, Type-C GPIO orientation, PM8550B rail, QSCRATCH/DWC3 PIPE clock switch), matched `site.AppleUSBXHCI` `kalloc_type_view` (`0xf88`) for balanced Host↔CDC teardown, resumed early-U3 transitions across `AppleUSBHostPort` enumeration retries (default `kern.tb710fu_otg_usb3=8`, `tb710fu-otg-usb3=0` USB2 fallback), and programmed `LU3LFPSRXTIM` (~300 ns U3 exit) + `snps,dis-u1/u2-entry-quirk`. Flashed B-slot `otg-v22-als-signed` (`242C5A91-703F-3000-9ACC-34DC72AE8146`, `sched_preemption_disable_debug_mode=0`); both Type-C orientations enumerate at 5 Gbps in 254 ms, auto-mount `/Volumes/Ventoy`, read 89.3–90.1 MB/s with 0 transfer link errors, and cleanly return to `COM5` CDC.
 - 本地 dev 的 1435efc 记录拖窗约 47 FPS，怀疑 WindowServer 单线程合成受 500–730 MHz CPU 频率限制。候选按 GPU 提交节奏提升 CPU/L3/DDR，并提前推进 DPU 交换队列。续跑平板上的严格预链接已通过。
 - dev@13a6cde 补齐直扫初次提交及预取的 DPU 步幅和 32 MiB 映射检查。平板 Xcode 原生 ARM64e、严格预链接、DarwinBoot、显示 ABI、FAT 与 AVB 均通过。B 槽 vendor_boot_b、vbmeta_b 读回通过，macOS、CDC 与 Wi-Fi SSH 恢复，运行内核 UUID 0BE7638E-6816-3F82-B6CB-9047FF4F23D9。回退镜像对应 fa9bbc2。证据在 out/desktop-adt-check/13a6cde-signed/。
 - 约 48 秒手动拖窗采样含前后区间，显示验证/退帧增量 2502/2501，整段约 53 FPS。超过 8 ms 的 GPU fence 计数无增长，GPU 约 63–65°C 且无 fault；未精确标记手势的 10 秒。日志见 out/stage4-13a6cde/manual-drag-20261210-122809.log。
