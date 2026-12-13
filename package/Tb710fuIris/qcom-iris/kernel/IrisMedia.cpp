@@ -290,8 +290,10 @@ int setFormat(Media *m, V4l2Format *f) {
     if (r) { closeIris(m); m->codecSet = false; return r; }
     const struct qcom_iris_buffer_query q = {.encoder = false, .codec = m->codec, .src_width = m->width, .src_height = m->height,
                                              .dst_width = alignUp(m->width, 128), .dst_height = alignUp(m->height, 32),
-                                             .num_vpp_pipe = m->iris.num_vpp_pipe};
+                                             .num_vpp_pipe = m->iris.num_vpp_pipe,
+                                             .max_mbpf = (MaxWidth / 16u) * (MaxHeight / 16u)};
     m->inSize = alignUp(qcom_iris_buffer_size(&q, QcomIrisBufInput), 4096);
+    if (!m->inSize) { closeIris(m); m->codecSet = false; return Einval; }
     f->num_planes = 1;
     f->planes[0].sizeimage = m->inSize;
     f->planes[0].bytesperline = 0;

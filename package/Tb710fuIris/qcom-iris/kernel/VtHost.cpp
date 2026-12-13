@@ -180,7 +180,7 @@ constexpr uint32_t DbufPauseMs = 500;
 // player falls behind, fills MaxInputs and starts over. A frame whose presentation time is less than ThinUs after the last one
 // handed over with pixels goes back as dropped (kVTDecodeInfo_FrameDropped, no pixel buffer): the references it is to the
 // stream stay in the device's decoder, which is the only place they are needed.
-constexpr int64_t ThinUs = 31000;   // a 30 Hz picture, less a little: every 8th frame of 240
+constexpr int64_t ThinUs = 31000;   // only for high-rate UHD aerials
 constexpr unsigned FrameTimes = 256;   // frames given to the device and not yet out: OUTPUT + the codec's delay + CAPTURE   // Qualcomm's AVC decoder asks 21 output slots at 720p
 constexpr uint32_t OutputBytes = 2u << 20;
 
@@ -880,21 +880,36 @@ bool setUpCapture(Session *s) {
     return true;
 }
 
-void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
+bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
+    const bool wide = to.format == cc("x420") || to.format == cc("xf20");
+    const uint32_t width = s->width, height = s->height;
+    const uint32_t uvSamples = (width + 1u) & ~1u;
+    const uint32_t chromaRows = (height + 1u) / 2u;
+    auto fits = [&](unsigned p, uint32_t samples, uint32_t rows) {
+        const auto &plane = to.plane[p];
+        return plane.offset <= to.size && plane.height >= rows &&
+               plane.bytesPerRow >= uint64_t(samples) * (wide ? 2u : 1u) &&
+               rows <= (to.size - plane.offset) / plane.bytesPerRow;
+    };
+    if (!width || !height || !from.bytes || to.planes != 2 ||
+        (!wide && to.format != cc("420v") && to.format != cc("420f")) ||
+        s->captureHeight < height || s->captureStride < uvSamples * (s->captureP010 ? 2u : 1u) ||
+        (uint64_t(s->captureHeight) + chromaRows) * s->captureStride > from.length ||
+        !fits(0, width, height) || !fits(1, uvSamples, chromaRows)) {
+        failed(62, int32_t(to.format));
+        return false;
+    }
     // Wired and mapped for this frame only: the pool frees a surface it no longer needs, and one the kernel still wired (kept
     // from frame to frame) took the player down when it did.
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(to.base, to.size, kIODirectionInOut, s->client->task);
-    if (!memory || memory->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(memory); failed(60, 0); return; }
+    if (!memory || memory->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(memory); failed(60, 0); return false; }
     IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
     uint8_t *surface = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
     if (!surface) failed(61, 0);
     if (surface) {
-        const uint32_t width = s->captureWidth < to.plane[0].width ? s->captureWidth : uint32_t(to.plane[0].width);
-        const uint32_t height = s->captureHeight < to.plane[0].height ? s->captureHeight : uint32_t(to.plane[0].height);
         const uint8_t *luma = from.bytes, *chroma = from.bytes + uint64_t(s->captureStride) * s->captureHeight;
         // A 10-bit stream's player asks for x420/xf20 pixel buffers (16 bits a sample, the value in the top 10): the 8 bits the
         // device gives widened, not copied as they are -- 8-bit samples in the low byte of each word read as black.
-        const bool wide = to.format == cc("x420") || to.format == cc("xf20");
         // P010 from the device is x420's layout already, row for row; into a 420v buffer its top bytes.
         const bool p010 = s->captureP010;
         auto row = [&](uint8_t *out, const uint8_t *in, uint32_t samples, uint64_t room) {
@@ -910,7 +925,6 @@ void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
             const uint32_t n = samples < room / 2 ? samples : uint32_t(room / 2);
             for (uint32_t x = 0; x < n; ++x) words[x] = uint16_t(in[x] << 8);
         };
-        const uint32_t chromaRows = (height + 1) / 2 < to.plane[1].height ? (height + 1) / 2 : uint32_t(to.plane[1].height);
         if (p010 && wide && to.plane[0].bytesPerRow == s->captureStride && to.plane[1].bytesPerRow == s->captureStride) {
             // The same rows the same distance apart: each plane one copy.
             memcpy(surface + to.plane[0].offset, luma, uint64_t(s->captureStride) * height);
@@ -920,7 +934,7 @@ void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
                 row(surface + to.plane[0].offset + y * to.plane[0].bytesPerRow, luma + uint64_t(y) * s->captureStride, width,
                     to.plane[0].bytesPerRow);
             for (uint32_t y = 0; y < chromaRows; ++y)
-                row(surface + to.plane[1].offset + y * to.plane[1].bytesPerRow, chroma + uint64_t(y) * s->captureStride, width,
+                row(surface + to.plane[1].offset + y * to.plane[1].bytesPerRow, chroma + uint64_t(y) * s->captureStride, uvSamples,
                     to.plane[1].bytesPerRow);
         }
         memory->performOperation(kIOMemoryIncoherentIOFlush, 0, to.size);
@@ -928,21 +942,29 @@ void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     OSSafeReleaseNULL(map);
     memory->complete();
     memory->release();
+    return surface != nullptr;
 }
 
 void handOverDropped(Session *s, int64_t frame, bool wait = true);
 bool syncFrame(Session *s, int64_t frame);
 bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, int64_t frame, bool sync, bool wait = true);
 
+// Both the temporal layer filter and pixel delivery must preserve normal 60/120 Hz content.
+// Read the input timing counters under the session lock.
+bool thinAerial(const Session *s) {
+    return uint64_t(s->width) * s->height >= 3840ull * 2160 &&
+           s->steps >= 16 && s->minStepUs > 0 && s->minStepUs < 6000;
+}
+
 // Returns whether the slot's pool surface went with the frame (direct): the slot then needs another.
-bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
+bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused, bool thin) {
     Mapped &buffer = s->capture[index];
     uint8_t message[256];
     const Session::FrameTime &time = s->frameTimes[uint64_t(frame) % FrameTimes];
     const int64_t pts = time.frame == frame ? time.ptsUs : -1;
     if (bytesused && pts >= 0) {
         // Shown when ThinUs have passed since the last shown, or when time went back (a loop, a seek, a new segment).
-        if (s->lastShownUs != INT64_MIN && pts >= s->lastShownUs && pts - s->lastShownUs < ThinUs) {
+        if (thin && s->lastShownUs != INT64_MIN && pts >= s->lastShownUs && pts - s->lastShownUs < ThinUs) {
             handOverDropped(s, frame);
             return false;
         }
@@ -992,8 +1014,14 @@ bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
     if (bytesused) {
         // The VPU wrote the picture past this CPU's caches: the lines an earlier frame's copy left over the buffer are dropped
         // before it is read.
-        if (buffer.buffer) buffer.buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, bytesused);
-        copyFrame(s, buffer, surface);
+        // The payload count can exclude the padding before UV. Sync the entire mapped
+        // capture allocation, including the chroma tail read by copyFrame.
+        if (buffer.buffer) buffer.buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, buffer.length);
+        if (!copyFrame(s, buffer, surface)) {
+            forgetSurfaces(s, &pixelBuffer, 1);
+            handOverDropped(s, frame);
+            return false;
+        }
     }
     // Demt: the frame, decoded into that pixel buffer.
     const bool sync = syncFrame(s, frame);
@@ -1216,7 +1244,7 @@ bool hevcSession(const Session *s);
 unsigned keptLayer(const Session *s) {
     if (!hevcSession(s) || s->temporalLayers < 2) return 7;
     unsigned kept = s->temporalLayers - 1;
-    if (s->steps >= 16 && s->minStepUs > 0 && s->minStepUs != INT64_MAX) {
+    if (thinAerial(s)) {
         const int64_t rate = 1000000 / s->minStepUs;
         unsigned drop = 0;
         while (drop + 1 < s->temporalLayers && (rate >> (drop + 1)) >= 30) ++drop;
@@ -1476,6 +1504,7 @@ void workerMain(void *argument, wait_result_t) {
         }
         if (s->stopping) break;
         const Event e = s->events[s->eventTail++ % 64];
+        const bool thin = e.type == TypeCaptureMplane && thinAerial(s);
         IOLockUnlock(s->lock);
         if (e.kind == MediaEvtEvent && e.type == EventSourceChange) {
             if (!s->captureStreaming) setUpCapture(s);
@@ -1487,7 +1516,7 @@ void workerMain(void *argument, wait_result_t) {
             s->capture[e.index].queued = false;
             bool handedOver = false;
             if (e.bytesused && !(e.flags & BufFlagError) && isOutstanding(s, e.sec)) {
-                handedOver = emitFrame(s, e.index, e.sec, e.bytesused);
+                handedOver = emitFrame(s, e.index, e.sec, e.bytesused, thin);
                 forgetFrame(s, e.sec);
                 IOLockLock(s->lock);
                 if (s->pendingFrames) --s->pendingFrames;

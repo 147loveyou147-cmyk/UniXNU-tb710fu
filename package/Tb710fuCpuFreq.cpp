@@ -14,7 +14,7 @@
 //   0  disabled
 //   1  read-only: map windows, parse LUTs, log live state
 //   3  static max non-turbo level on all 4 domains + L3
-//   4  16 ms dynamic governor with GPU frame floor + L3 scaling
+//   4  adaptive governor with GPU frame floor + L3 scaling
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
@@ -90,20 +90,16 @@ constexpr uint32_t kCpuDdrKbps[kDdrLevels] = {
 // averages roughly 260 ‰ by this metric.
 constexpr uint32_t kSustainedAvgPm = 500u;
 // A single performance domain must stay this hot for kHotSustainTicks windows
-// before a one-thread workload is treated as sustained (~6 windows × 8–16 ms
-// ≈ 50–100 ms). A migrating background thread never reaches this.
+// before a one-thread workload is treated as sustained.
 constexpr uint32_t kHotBusyPm = 800u;
 constexpr unsigned kHotSustainTicks = 6u;
 // Ceiling for DDR when the window is not "really loaded": one background core
 // cannot consume the full LPDDR5X tier, and level 5 (8.2 GB/s) keeps ACV
 // perfmode off (< 10.69 GB/s) on an idle desktop. Framing bypasses this cap.
 constexpr unsigned kTopCeilDdr = kDdrLevels - 5u;
-// Deep-idle polling: below this rate for kDeepIdleTicks windows the governor
-// may sleep kDeepIdleSleepMs instead of 16 ms. Kept at 24 ms so a touch-induced
-// load spike is still seen within roughly one frame.
+// Slow polling only after all domains settle with the screen off.
 constexpr uint32_t kDeepIdleBusyPm = 120u;
 constexpr unsigned kDeepIdleTicks = 8u;
-constexpr unsigned kDeepIdleSleepMs = 24u;
 
 struct BcmInfo {
     uint32_t addr;
@@ -472,7 +468,7 @@ void governorThread(void *, wait_result_t) {
     uint32_t changes[kDomains] = {};
     bool fastPoll = false;
     bool ddrInitTried = false;
-    unsigned ddrDelayTicks = 0;
+    uint64_t ddrDelayNs = 0;
     unsigned downDdr = 0;
     // Hysteresis state for the static-desktop policy (see kHotSustainTicks).
     unsigned hotTicks = 0;      // consecutive windows with one domain really hot
@@ -481,9 +477,10 @@ void governorThread(void *, wait_result_t) {
     bool sustained = false;
 
     for (;;) {
-        // Deep idle may poll slower; framing and any load keep the 16 ms cadence.
+        // Sample inside a 144 Hz frame during interaction. Leave static screens
+        // on the normal cadence and use the slow tier only with the panel dark.
         const bool quietPanel = deepIdle && !fastPoll && tb710fu_backlight_is_off();
-        IOSleep(quietPanel ? 64u : (fastPoll ? 8 : (deepIdle ? kDeepIdleSleepMs : 16u)));
+        IOSleep(quietPanel ? 64u : (fastPoll ? 6u : 16u));
         const bool screenOff = tb710fu_backlight_is_off();
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;
@@ -506,13 +503,14 @@ void governorThread(void *, wait_result_t) {
                 const uint32_t delta = now - submits;
                 if (!screenOff && delta != 0u) {
                     frameEnd = t + frameAbs;
+                    if (!subWinCount) subWinNs = 0;
                     subWinCount += delta;
                 }
                 submits = now;
             }
-            subWinNs += ns;
-            if (subWinCount >= 4u) {
-                // >= 4 GPU fence submissions within <= 250 ms (>= 16 FPS continuous UI drag,
+            if (subWinCount) subWinNs += ns;
+            if (subWinCount >= 4u || (subWinCount >= 2u && subWinNs <= 24000000ull)) {
+                // Two quick submissions or four within 250 ms (continuous UI drag,
                 // mouse/trackpad movement, scrolling, video, or 3D): hold SM8650 low-voltage
                 // efficiency-knee CPU + L3 + DDR floors so WindowServer never stalls at ~600 MHz.
                 highFpsEnd = t + highFpsHoldAbs;
@@ -553,7 +551,7 @@ void governorThread(void *, wait_result_t) {
         };
         const uint32_t *thermalCapKHz = (gpuTemp >= 920) ? kHotCapKHz
                                                          : ((gpuTemp >= 880) ? kWarmCapKHz : nullptr);
-        const unsigned downHold = (!framing && !fastPoll) ? 3u : (highFps ? 5u : (fastPoll ? 5u : 4u));
+        const unsigned downHold = fastPoll ? 7u : 3u;
         IOLockLock(gLock);
         for (unsigned d = 0; d < kDomains; ++d) {
             gCurBusyPm[d] = static_cast<uint32_t>(busy[d]);
@@ -605,7 +603,7 @@ void governorThread(void *, wait_result_t) {
             }
             if (d > 0) {
                 quiet[d] = busy[d] < 250 ? quiet[d] + 1 : 0;
-                if (quiet[d] < (fastPoll ? 12u : 6u)) {
+                if (quiet[d] < (fastPoll ? 16u : 6u)) {
                     while (want + 1 < l.count && l.khz[want] * 3 < l.khz[l.count - 1]) ++want;
                 }
             }
@@ -621,7 +619,7 @@ void governorThread(void *, wait_result_t) {
                 const bool overThermal = (thermalCapKHz && l.khz[cur[d]] > thermalCapKHz[d]);
                 if (overThermal || ++down[d] >= downHold) {
                     // During active framing, step down gradually to avoid sawtooth frame jitter.
-                    const unsigned next = (framing && cur[d] > want + 2u) ? (cur[d] - 2u) : want;
+                    const unsigned next = (!overThermal && framing && cur[d] > want + 2u) ? (cur[d] - 2u) : want;
                     cur[d] = next;
                     down[d] = 0;
                     setDomainLevel(d, next);
@@ -651,9 +649,7 @@ void governorThread(void *, wait_result_t) {
         // maxPBusy deliberately excludes d0 (it only aggregates the performance
         // domains, see the `d > 0` guard on its update), so a quiet big cluster
         // with a busy little cluster - exactly what a touch or a UI thread looks
-        // like - must not count as deep idle. Slowing the governor to 24 ms while
-        // d0 is loaded would delay the boost that a drag needs by up to three
-        // 120 Hz frames, so d0 gates this tier too.
+        // like - must not count as deep idle.
         const bool allDomainsQuiet = !highFps && !framing && maxPBusy < kDeepIdleBusyPm && busy[0] < kDeepIdleBusyPm;
         if (allDomainsQuiet) {
             if (deepIdleTicks < kDeepIdleTicks) ++deepIdleTicks;
@@ -705,10 +701,8 @@ void governorThread(void *, wait_result_t) {
                     downL3 = 0;
                     setL3Level(curL3);
                 } else if (wantL3 < curL3) {
-                    // Static-desktop fix: 8 windows (~64–128 ms) of hold before dropping
-                    // L3. Dropping to 3 windows in the quiet, non-framing case removes
-                    // needless latency; framing keeps the original 8 for stability.
-                    const unsigned holdL3 = (!framing && !fastPoll) ? 3u : 8u;
+                    // Hold L3 for about 66 ms when framing and 48 ms when quiet.
+                    const unsigned holdL3 = fastPoll ? 11u : 3u;
                     if (++downL3 >= holdL3) {
                         curL3 = wantL3;
                         downL3 = 0;
@@ -736,7 +730,8 @@ void governorThread(void *, wait_result_t) {
         // CPU-side LLCC (SH0) + LPDDR5X (MC0) + ACV RPMh BCM dynamic voting (after WCN rails settle).
         if (gDdrEnable) {
             if (!ddrInitTried) {
-                if (++ddrDelayTicks >= 900u) { /* ~15s after governor start */
+                ddrDelayNs += ns;
+                if (ddrDelayNs >= 15000000000ull) {
                     ddrInitTried = true;
                     initCpuDdrVoter();
                 }
@@ -772,10 +767,8 @@ void governorThread(void *, wait_result_t) {
                     downDdr = 0u;
                     sendCpuDdrVote(wantDdr);
                 } else if (wantDdr < gDdr.curLevel) {
-                    // Static-desktop fix: 12/24 windows (~190–380 ms) held DDR high
-                    // long after a transient. 4 windows (~32–64 ms) in the quiet
-                    // non-framing case; framing keeps the original 24 for stability.
-                    const unsigned holdDdr = (!framing && !fastPoll) ? 4u : (fastPoll ? 24u : 12u);
+                    // About 192 ms during interaction and 64 ms on a quiet desktop.
+                    const unsigned holdDdr = fastPoll ? 32u : 4u;
                     if (++downDdr >= holdDdr) {
                         downDdr = 0u;
                         sendCpuDdrVote(wantDdr);
