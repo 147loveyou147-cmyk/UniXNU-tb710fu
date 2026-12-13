@@ -23,3 +23,4 @@
 0023-tb710fu-amp-edge-scheduler.patch
 0024-tb710fu-root-data-space.patch
 0025-tb710fu-platform-sleep.patch
+0026-tb710fu-necp-allow-local-network.patch
