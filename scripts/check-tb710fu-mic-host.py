@@ -86,6 +86,7 @@ hal=Path('hal/Tb710fuAudioPlugIn.c').read_text()
 callback=hal[hal.index('static OSStatus DoIOOperation('):]
 callback=callback[:callback.index('\n}')+2]
 test('hal_io',r'''
+#define TB710FU_HAL_RAW_TEST 1
 #include "Tb710fuAudioAbi.h"
 #include <assert.h>
 #include <string.h>

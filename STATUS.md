@@ -12,14 +12,15 @@
   - Zero-copy 4-pipe DPU direct scanout (`VIG0..3`) with stride/32 MiB bounds checks and 60/120/144 Hz support.
   - NativeMetal fixes: AIR vertex attribute float reflection (fixed inverted models), `fs_kill` `A6XX_LATE_Z` + `fs_prefetch` fix (fixed alpha-cutout leaf flicker), `CADisplayLink` high-refresh unlock without PAC crash.
   - Coordinated CPU/GPU thermal DVFS (`Tb710fuCpuFreq` + `Tb710fuA750`, 84–91°C soft taper, 578 MHz floor) + dynamic refresh-aligned touch HID coalescing (`touch_hid` −86%); PlayCover Minecraft PE runs up to 120 FPS (avg `gpuwait` 1.68 ms, 0 faults).
-- **Four-Speaker Audio (`c3a1945`, `c5b4069`)**: All four AW88461 amps (`0x34`–`0x37`, GPIO2 reset pad claimed for `0x36`) + ADSP AudioReach 48 kHz stereo playback + `Tb710fuAudio.driver` CoreAudio HAL verified on hardware.
+- **Four-Speaker & Built-In Dual-Mic Audio (`c3a1945`, `a23ac2b`)**: Four AW88461 amps (`0x34`–`0x37`) + WCD9395 dual analog mics (`AMIC1`/`AMIC3` over `swr2`, LPASS VA/TX macro 75 Hz HPF, +18 dB analog / +18 dB digital gain) + full-duplex isolated ADSP AudioReach 48 kHz stereo DMA + `Tb710fuAudio.driver` HAL with real-time bandpass/noise-gate DSP and input volume control (`kObjInVolume`).
+- **Root `/` Capacity Forwarding (`021d240`)**: `0024-tb710fu-root-data-space.patch` forwards `/System/Volumes/Data` capacity in `vfs_getattr("/")`, fixing apps reporting insufficient disk space on the sealed root volume.
 - **Wi-Fi 7 & Bluetooth (WCN7850)**: `wifi=5` native `IO80211Controller` + `unixnu-wpa_supplicant` (>1 GB traffic, 0 drops); `bt=4` 3 Mbaud UART + QCA IBS + Apple/Broadcom VSC shim + native `bluetoothd`/`BlueTool` online in macOS Control Center.
 - **Core Platform**: Internal UFS APFS boot + persistent Data volume, NT36532 SPI multi-touch, dual SY7758 backlight slider & auto-sleep, ADSP GLINK battery + PMIC-GLINK `AppleSMC`, Mac App Store / FairPlay (`acm_fastsim=1`, `vmm-hide`), and ad-hoc iOS app launch (`no-lc=1`).
 
 ## Open / Disabled by Default
 
 - **Camera (`48c978a`, `tb710fu-cam`)**: Front GC13A2 / Rear OV13B10 + Virtual UVC 1.1 merged via PR #4, **disabled by default** (do not set `tb710fu-cam=1`) due to resource contention with Iris33 hardware video decode.
-- **Internal Microphone (WCD9395)**: ADSP PRM votes verified (`status=0`); `swr2` frame-gen and CoreAudio capture HAL bring-up pending.
+- **Platform Standby (`3a2b40c`)**: `0025-tb710fu-platform-sleep.patch` + `Tb710fuArmCpu` (`7620b651`) + PON wake filter merged (10/10 offline standby sims PASS); sleep remains disabled on default boot pending live hardware resume verification.
 - **Minor Polish**: 60/120→144 Hz single-frame mode-switch flash; dynamic lock-screen green-block investigation; occasional 200 ms frame spikes under heavy 3D camera pans.
 
 ## Branch & Release Baseline

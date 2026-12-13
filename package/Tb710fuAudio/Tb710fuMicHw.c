@@ -224,10 +224,13 @@ int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t va
     if (swr_rd(swr2_va, dev, 0x3404u, &id3, delay_us)) goto failed;
     st.chip_id = ((uint32_t)id2 << 8) | id3;
 
-    /* wcd939x_io_init: analog bias + 10ms precharge */
+    /* wcd939x_io_init: analog bias + 10ms precharge + TX front-end bias */
     if (swr_wr(swr2_va, dev, 0x3001u, 0xC0u, delay_us, 0u)) goto failed;
     delay_us(10000u);
     if (swr_wr(swr2_va, dev, 0x3001u, 0x80u, delay_us, 0u)) goto failed;
+    if (swr_wr(swr2_va, dev, 0x31E1u, 0x14u, delay_us, 0u)) goto failed;
+    if (swr_rmw(swr2_va, dev, 0x31DFu, 0x1Fu, 0x08u, delay_us)) goto failed;
+    if (swr_rmw(swr2_va, dev, 0x308Fu, 0x01u, 0x00u, delay_us)) goto failed;
 
     /* MICB1..4 noise filter + LDO driver bias */
     if (swr_rmw(swr2_va, dev, 0x306Bu, 0xE0u, 0xE0u, delay_us)) goto failed;
@@ -250,15 +253,15 @@ int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t va
     if (swr_wr(swr2_va, dev, 0x3025u, 0x50u, delay_us, 0u)) goto failed;
     delay_us(2000u);
 
-    /* Route AMIC1->ADC1 and AMIC3->ADC2, analog mode, 12 dB analog gain */
+    /* Route AMIC1->ADC1 and AMIC3->ADC2, analog mode, 18 dB analog gain */
     if (swr_wr(swr2_va, dev, 0x345Au, 0x03u, delay_us, 0u)) goto failed; /* AMIC1 & AMIC3 analog */
     if (swr_wr(swr2_va, dev, 0x3127u, (3u << 3) | 1u, delay_us, 0u)) goto failed; /* CH1=AMIC1, CH2=AMIC3 */
     if (swr_wr(swr2_va, dev, 0x3457u, 0x02u, delay_us, 0u)) goto failed; /* REQ_CTL: FS_RATE_4P8 */
-    if (swr_wr(swr2_va, dev, 0x300Eu, 0x8Cu, delay_us, 0u)) goto failed; /* TX_CH1 enable + 12 dB */
-    if (swr_wr(swr2_va, dev, 0x300Fu, 0xECu, delay_us, 0u)) goto failed; /* TX_CH2 enable + HPF1/2 init + 12 dB */
+    if (swr_wr(swr2_va, dev, 0x300Eu, 0x92u, delay_us, 0u)) goto failed; /* TX_CH1 enable + 18 dB */
+    if (swr_wr(swr2_va, dev, 0x300Fu, 0xF2u, delay_us, 0u)) goto failed; /* TX_CH2 enable + HPF1/2 init + 18 dB */
     if (swr_wr(swr2_va, dev, 0x3410u, 0x55u, delay_us, 0u)) goto failed; /* TX0/TX1 ADC_LP as on Ubuntu */
     if (swr_wr(swr2_va, dev, 0x3405u, 0x00u, delay_us, 0u)) goto failed; /* SWR TX clk 9.6 MHz */
-    if (swr_wr(swr2_va, dev, 0x300Fu, 0x8Cu, delay_us, 0u)) goto failed; /* clear HPF1/2 init */
+    if (swr_wr(swr2_va, dev, 0x300Fu, 0x92u, delay_us, 0u)) goto failed; /* clear HPF1/2 init */
     st.stage = 5u;
 
     /* 5. Configure SoundWire Master Port 2 <-> WCD9395 Slave DP1 (ch0+ch1) and bank-switch. */
@@ -290,19 +293,35 @@ int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t va
     if (st.mcp_status == UINT32_MAX || (st.mcp_status & 1u) != nxt_bank) goto failed;
     st.stage = 6u;
 
-    /* 6. Configure LPASS TX macro DEC0 (SWR_MIC0) and DEC1 (SWR_MIC1) at 48 kHz. */
+    /* 6. Configure LPASS TX macro DEC0 (SWR_MIC0) and DEC1 (SWR_MIC1) at 48 kHz.
+     * Follow Linux tx_macro_enable_dec(): mute, enable HPF (bit 4 = 0x10) at 150 Hz
+     * with HPF_F_CHANGE pulse, settle 10 ms, step down to 75 Hz (0x30) + pulse, then unmute. */
     mmio_wr(txmacro_va, 0x00d0u, 0u);
     mmio_wr(txmacro_va, 0x00d4u, 0u);
     mmio_wr(txmacro_va, 0x0104u, 0x01u); /* ADC_MUX0_CFG1 = SWR_MIC */
     mmio_wr(txmacro_va, 0x0100u, 0x01u); /* ADC_MUX0_CFG0 = SWR_MIC0 (ADC1) */
     mmio_wr(txmacro_va, 0x010Cu, 0x01u); /* ADC_MUX1_CFG1 = SWR_MIC */
     mmio_wr(txmacro_va, 0x0108u, 0x02u); /* ADC_MUX1_CFG0 = SWR_MIC1 (ADC2) */
-    mmio_wr(txmacro_va, 0x0404u, 0x40u); /* TX0_PATH_CFG0: ADC, HPF 150Hz */
-    mmio_wr(txmacro_va, 0x0484u, 0x40u); /* TX1_PATH_CFG0: ADC, HPF 150Hz */
+    mmio_wr(txmacro_va, 0x0400u, 0x34u); /* TX0_PATH_CTL: 48kHz, muted, clk_en */
+    mmio_wr(txmacro_va, 0x0480u, 0x34u); /* TX1_PATH_CTL: 48kHz, muted, clk_en */
+    mmio_wr(txmacro_va, 0x0404u, 0x50u); /* TX0_PATH_CFG0: HPF_EN (0x10) | 150Hz (0x40) */
+    mmio_wr(txmacro_va, 0x0484u, 0x50u); /* TX1_PATH_CFG0: HPF_EN (0x10) | 150Hz (0x40) */
+    mmio_wr(txmacro_va, 0x0418u, 0x02u); /* TX0_PATH_SEC2: HPF_F_CHANGE */
+    mmio_wr(txmacro_va, 0x0498u, 0x02u); /* TX1_PATH_SEC2: HPF_F_CHANGE */
+    mmio_wr(txmacro_va, 0x0418u, 0x01u); /* TX0_PATH_SEC2: HPF_ZERO_GATE */
+    mmio_wr(txmacro_va, 0x0498u, 0x01u); /* TX1_PATH_SEC2: HPF_ZERO_GATE */
+    delay_us(10000u);
+    mmio_wr(txmacro_va, 0x0404u, 0x30u); /* TX0_PATH_CFG0: HPF_EN (0x10) | 75Hz (0x20) */
+    mmio_wr(txmacro_va, 0x0484u, 0x30u); /* TX1_PATH_CFG0: HPF_EN (0x10) | 75Hz (0x20) */
+    mmio_wr(txmacro_va, 0x0418u, 0x02u);
+    mmio_wr(txmacro_va, 0x0498u, 0x02u);
+    mmio_wr(txmacro_va, 0x0418u, 0x01u);
+    mmio_wr(txmacro_va, 0x0498u, 0x01u);
+    delay_us(6000u);
+    mmio_wr(txmacro_va, 0x040Cu, 0x12u); /* TX0_VOL_CTL: +18 dB */
+    mmio_wr(txmacro_va, 0x048Cu, 0x12u); /* TX1_VOL_CTL: +18 dB */
     mmio_wr(txmacro_va, 0x0400u, 0x24u); /* TX0_PATH_CTL: 48kHz, unmuted, clk_en */
     mmio_wr(txmacro_va, 0x0480u, 0x24u); /* TX1_PATH_CTL: 48kHz, unmuted, clk_en */
-    mmio_wr(txmacro_va, 0x040Cu, 0x00u); /* TX0_VOL_CTL: 0 dB */
-    mmio_wr(txmacro_va, 0x048Cu, 0x00u); /* TX1_VOL_CTL: 0 dB */
     st.stage = 7u;
 
     if (out) *out = st;
