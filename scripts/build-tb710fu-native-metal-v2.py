@@ -45,6 +45,9 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0005-a750-route-linear-color-passes-to-sysmem.patch",
     "patches/native-metal/0006-a750-fix-fs-prefetch-ij-write-disable.patch",
     "patches/native-metal/0007-forward-additional-compiler-arguments.patch",
+    "patches/native-metal/0008-refresh-recycled-video-surfaces.patch",
+    "patches/native-metal/0009-coreimage-msl-headers.patch",
+    "patches/native-metal/0010-argument-encoder-buffer-binding.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
@@ -535,6 +538,9 @@ def build_native_metal_v2(
     # Stage a clean compile-time view under `work/` if the source contains the typo.
     mm_compile_file = mm_file
     mm_text = mm_file.read_text(encoding="utf-8")
+    for marker in ('sel_registerName("additionalCompilerArguments")', 'const BOOL videoPool =',
+                   'const BOOL wantsCiHeader =', '- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:'):
+        require(mm_text.count(marker) == 1, f"Expected one NativeMetal implementation of {marker}")
     pr67_bug = (
         '        SEL glModeSel = sel_registerName("openGLModeEnabled");\n'
         '        if (descriptor && [descriptor respondsToSelector:glModeSel]) {\n'
