@@ -49,6 +49,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0009-coreimage-msl-headers.patch",
     "patches/native-metal/0010-argument-encoder-buffer-binding.patch",
     "patches/native-metal/0011-weather-depth-and-arguments.patch",
+    "patches/native-metal/0012-vertex-buffer-address-table.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
