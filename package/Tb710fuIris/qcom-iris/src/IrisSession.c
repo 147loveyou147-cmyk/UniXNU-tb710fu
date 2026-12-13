@@ -182,7 +182,10 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
     case SetU32: return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, cap_value(s, id));
     case SetStage: {
         uint32_t mode = 2;
-        if (!s->encoder && res_is_less_than(s->src_width, s->src_height, 1280, 720)) mode = 1;
+        /* Keep HEVC on the same two-stage path used to size its internal
+         * buffers, including after the coded-size notification. */
+        if (!s->encoder && s->codec != QcomIrisCodecHevc &&
+            res_is_less_than(s->src_width, s->src_height, 1280, 720)) mode = 1;
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, mode);
     }
     case SetPipe: return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, cap_value(s, QcomIrisCapPipe));

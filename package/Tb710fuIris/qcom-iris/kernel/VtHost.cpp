@@ -2557,9 +2557,6 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     if (d.codec != cc("avc1") && d.codec != cc("hvc1") && d.codec != cc("hev1")) return -12906;
     if (d.codec != cc("avc1") && !hevcOffered()) return -12906;   // not listed: VideoToolbox decodes it itself
     if (!decodableFormat(d)) return -12910;   // kVTVideoDecoderUnsupportedDataFormatErr
-    // Cropped HEVC pictures with partial 8-line blocks exhibit stale reference
-    // rows on Iris. Decline before allocating queues so VT can select software.
-    if (d.codec != cc("avc1") && (d.height & 7u)) return -12910;
     // Large bitstream queues can exhaust the shared IOVA pool during login.
     if (uint64_t(d.width) * d.height > 4096ull * 2176) return -12910;
     if (!parameterSets(s, d)) return -12909;
