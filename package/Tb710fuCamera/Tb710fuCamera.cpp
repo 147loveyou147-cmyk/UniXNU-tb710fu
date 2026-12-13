@@ -1636,13 +1636,36 @@ static bool bringUpSubsysForProbe()
     return true;
 }
 
-static void cameraWorker(void *, wait_result_t)
+static void cameraWorker(void *arg, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "tb710fu-camera");
-    IOSleep(10000);
+    if (arg != nullptr) {
+        IOSleep(10000);
+    }
     (void)bringUpSubsysForProbe();
     tb710fu_uvc_start();
     thread_terminate(current_thread());
+}
+
+static int startCameraWorker(bool bootDelay)
+{
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return 0;
+    gCam.lock = IOLockAlloc();
+    if (!gCam.lock) {
+        __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
+        return ENOMEM;
+    }
+    thread_t thr = nullptr;
+    if (kernel_thread_start(cameraWorker, bootDelay ? (void *)1 : nullptr, &thr) != KERN_SUCCESS) {
+        IOLockFree(gCam.lock);
+        gCam.lock = nullptr;
+        __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
+        return EAGAIN;
+    }
+    thread_deallocate(thr);
+    return 0;
 }
 
 } // namespace
@@ -1652,14 +1675,17 @@ extern "C" void tb710fu_camera_start(void)
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("tb710fu-cam", &enabled, sizeof(enabled)) || !enabled)
         return;
-    uint32_t expected = 0;
-    if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return;
-    gCam.lock = IOLockAlloc();
-    if (!gCam.lock) return;
-    thread_t thr = nullptr;
-    if (kernel_thread_start(cameraWorker, nullptr, &thr) == KERN_SUCCESS)
-        thread_deallocate(thr);
+    (void)startCameraWorker(true);
+}
+
+extern "C" int tb710fu_camera_enable(void)
+{
+    return startCameraWorker(false);
+}
+
+extern "C" int tb710fu_camera_is_enabled(void)
+{
+    return __atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
 
 extern "C" bool tb710fu_camera_is_present(uint32_t camIdx)

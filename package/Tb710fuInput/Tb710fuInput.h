@@ -49,6 +49,13 @@ bool tb710fu_backlight_auto_tick(void);
 void tb710fu_backlight_auto_get_info(uint32_t *out_mlux, int32_t *out_trim,
                                      uint32_t *out_goal, uint32_t *out_cur);
 
+/* Native IOHIDDevice sensor bridges (AppleUSBALSService for CoreBrightness
+ * System Settings auto-brightness toggle + 3D Accelerometer HID sensor). */
+bool tb710fu_hid_als_ready(void);
+void tb710fu_hid_als_report(uint32_t milli_lux);
+bool tb710fu_hid_accel_ready(void);
+void tb710fu_hid_accel_report(int16_t gx_mg, int16_t gy_mg, int16_t gz_mg);
+
 /* COM5 diagnostic report for touch and hardware keys. */
 void tb710fu_input_report(void);
 

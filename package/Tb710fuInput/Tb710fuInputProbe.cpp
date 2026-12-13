@@ -147,6 +147,8 @@ enum HidDeviceKind {
     kHidKeys = 1,
     kHidPointer = 2,
     kHidKeyboard = 3,
+    kHidAls = 4,
+    kHidAccel = 5,
 };
 
 struct InputBuffers {
@@ -158,6 +160,8 @@ struct InputBuffers {
     uint64_t keysVtable[TB710FU_HID_VTABLE_SLOTS];
     uint64_t pointerVtable[TB710FU_HID_VTABLE_SLOTS];
     uint64_t keyboardVtable[TB710FU_HID_VTABLE_SLOTS];
+    uint64_t alsVtable[TB710FU_HID_VTABLE_SLOTS];
+    uint64_t accelVtable[TB710FU_HID_VTABLE_SLOTS];
 };
 InputBuffers *gBuf = nullptr;
 
@@ -165,16 +169,23 @@ InputBuffers *gBuf = nullptr;
 ::IOService *gKeysDevice = nullptr;
 ::IOService *gPointerDevice = nullptr;
 ::IOService *gKeyboardDevice = nullptr;
+::IOService *gAlsDevice = nullptr;
+::IOService *gAccelDevice = nullptr;
 ::IOService *gHidResource = nullptr;
 
 bool gTouchVtableReady = false;
 bool gKeysVtableReady = false;
 bool gPointerVtableReady = false;
 bool gKeyboardVtableReady = false;
+bool gAlsVtableReady = false;
+bool gAccelVtableReady = false;
 bool gHidMetaAttempted = false;
 bool gTouchReportSent = false;
 bool gKeysReportSent = false;
 bool gPointerReportSent = false;
+volatile uint32_t gAlsReady = 0u;
+volatile uint32_t gAccelReady = 0u;
+IOLock *gSensorHidLock = nullptr;
 
 thread_t gTouchThread = nullptr;
 thread_t gKeysThread = nullptr;
@@ -184,6 +195,8 @@ IOBufferMemoryDescriptor *gTouchReport = nullptr;
 IOBufferMemoryDescriptor *gKeysReport = nullptr;
 IOBufferMemoryDescriptor *gPointerReport = nullptr;
 IOBufferMemoryDescriptor *gKeyboardReport = nullptr;
+IOBufferMemoryDescriptor *gAlsReport = nullptr;
+IOBufferMemoryDescriptor *gAccelReport = nullptr;
 uint8_t gLastTouch[TB710FU_HID_TOUCH_BYTES];
 uint8_t gLastKeys[TB710FU_HID_KEY_BYTES];
 uint8_t gLastPointer[TB710FU_HID_POINTER_BYTES];
@@ -441,6 +454,10 @@ bool adopt_vtable(::IOService *device, uint64_t *table, HidDeviceKind kind)
         gPointerVtableReady = true;
     } else if (kind == kHidKeyboard) {
         gKeyboardVtableReady = true;
+    } else if (kind == kHidAls) {
+        gAlsVtableReady = true;
+    } else if (kind == kHidAccel) {
+        gAccelVtableReady = true;
     } else {
         gKeysVtableReady = true;
     }
@@ -493,6 +510,41 @@ const uint8_t kKeyboardReportDescriptor[] = {
     0xC0u         /* End Collection */
 };
 
+/* USB HID Sensor Page (0x20) Ambient Light (0x41): 32-bit unsigned Illuminance
+ * (0x04D1) with Unit Exponent -3 (milli-lux -> lux). Matches AppleHIDALSService
+ * (AppleUSBALSService + AppleHIDALS.plugin) for CoreBrightness native auto-brightness. */
+const uint8_t kAlsReportDescriptor[] = {
+    0x05u, 0x20u,                   /* Usage Page (Sensor) */
+    0x09u, 0x41u,                   /* Usage (Light: Ambient Light) */
+    0xA1u, 0x01u,                   /* Collection (Application) */
+    0x0Au, 0xD1u, 0x04u,            /*   Usage (Data Field: Light Illuminance) */
+    0x15u, 0x00u,                   /*   Logical Minimum (0) */
+    0x27u, 0x00u, 0xE1u, 0xF5u, 0x05u, /* Logical Maximum (100000000 mlux) */
+    0x55u, 0x0Du,                   /*   Unit Exponent (-3) */
+    0x75u, 0x20u,                   /*   Report Size (32) */
+    0x95u, 0x01u,                   /*   Report Count (1) */
+    0x81u, 0x02u,                   /*   Input (Data, Var, Abs) */
+    0xC0u                           /* End Collection */
+};
+
+/* USB HID Sensor Page (0x20) 3D Accelerometer (0x73): 3x 16-bit signed axes
+ * (0x0453 X, 0x0454 Y, 0x0455 Z) with Unit Exponent -3 (milli-G). */
+const uint8_t kAccelReportDescriptor[] = {
+    0x05u, 0x20u,                   /* Usage Page (Sensor) */
+    0x09u, 0x73u,                   /* Usage (Motion: Accelerometer 3D) */
+    0xA1u, 0x01u,                   /* Collection (Application) */
+    0x0Au, 0x53u, 0x04u,            /*   Usage (Acceleration Axis X) */
+    0x0Au, 0x54u, 0x04u,            /*   Usage (Acceleration Axis Y) */
+    0x0Au, 0x55u, 0x04u,            /*   Usage (Acceleration Axis Z) */
+    0x16u, 0x00u, 0x80u,            /*   Logical Minimum (-32768) */
+    0x26u, 0xFFu, 0x7Fu,            /*   Logical Maximum (32767) */
+    0x55u, 0x0Du,                   /*   Unit Exponent (-3, milli-G) */
+    0x75u, 0x10u,                   /*   Report Size (16) */
+    0x95u, 0x03u,                   /*   Report Count (3) */
+    0x81u, 0x02u,                   /*   Input (Data, Var, Abs) */
+    0xC0u                           /* End Collection */
+};
+
 /* The family calls this through the adopted table; `self` is the IOHIDDevice
  * instance, which is how the descriptors are told apart. */
 IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out)
@@ -513,6 +565,12 @@ IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out)
     } else if ((const void *)self == (const void *)gKeyboardDevice) {
         descriptor = kKeyboardReportDescriptor;
         length = (unsigned)sizeof(kKeyboardReportDescriptor);
+    } else if ((const void *)self == (const void *)gAlsDevice) {
+        descriptor = kAlsReportDescriptor;
+        length = (unsigned)sizeof(kAlsReportDescriptor);
+    } else if ((const void *)self == (const void *)gAccelDevice) {
+        descriptor = kAccelReportDescriptor;
+        length = (unsigned)sizeof(kAccelReportDescriptor);
     } else {
         return kIOReturnNotAttached;
     }
@@ -655,26 +713,28 @@ const OSMetaClass *ensure_hid_metaclass()
     device->setProperty("VendorID", vendor, 32);
     device->setProperty("ProductID", product_id, 32);
     device->setProperty("VersionNumber", 0x0100, 32);
-    device->setProperty("Transport", kind == kHidKeys ? "SPMI" : "SPI");
-    if (kind == kHidTouch) {
-        /* Native macOS 27.3 Digitizer: let IOHIDEventDriver / AppleUserHIDEventService
-         * match (do NOT set Manufacturer="Apple", which hijacks the device onto
-         * AppleMultitouchHIDService), enable DigitizerCollectionDispatch for
-         * multi-finger collections, and bind kUSBContainerID/displayUUID to
-         * NativeLegacyDisplay's IOMFBUUID. */
+    device->setProperty("Transport",
+                        kind == kHidKeys ? "SPMI"
+                        : (kind == kHidAls || kind == kHidAccel) ? "ADSP" : "SPI");
+    if (kind == kHidTouch || kind == kHidAls) {
         char uuid[37];
         compute_display_container_uuid(uuid);
         device->setProperty("kUSBContainerID", uuid);
         device->setProperty("displayUUID", uuid);
         device->setProperty("DisplayIntegrated", kOSBooleanTrue);
-        device->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
+        if (kind == kHidTouch) {
+            device->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
+        }
     }
     device->setProperty("PrimaryUsagePage", usage_page, 32);
     device->setProperty("PrimaryUsage", usage, 32);
     device->setProperty("Built-In", kOSBooleanTrue);
     /* The generic event personality: without it the family creates the
-     * interface but no event service, and nothing reaches WindowServer. */
-    device->setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+     * interface but no event service, and nothing reaches WindowServer.
+     * Omit on ALS so AppleUSBALSService (AppleHIDALSService.kext) claims it. */
+    if (kind != kHidAls) {
+        device->setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+    }
     return device;
 }
 
@@ -1874,8 +1934,77 @@ void input_worker(void *, wait_result_t)
     }
 
     if (gOptions.keys_stage == (int)TB710FU_KEYS_ON) keys_start();
+
+    /* Native HID bridges for ADSP sensors (ALS + 3D Accelerometer) when tb710fu-als=1. */
+    unsigned alsEnabled = 0;
+    if (PE_parse_boot_argn("tb710fu-als", &alsEnabled, sizeof(alsEnabled)) && alsEnabled) {
+        if (!gHidResource) gHidResource = wait_for_hid_resource(10000u);
+        if (!gSensorHidLock) gSensorHidLock = IOLockAlloc();
+        if (gHidResource && gBuf) {
+            gAlsDevice = create_hid_device("TB710FU Ambient Light Sensor",
+                                           0x20u /* Sensor */, 0x41u /* Ambient Light */,
+                                           0x05acu /* AppleHIDALSService VendorID */, 0x8262u,
+                                           gBuf->alsVtable, kHidAls);
+            gAlsReport = IOBufferMemoryDescriptor::withCapacity(4u, kIODirectionNone);
+            if (gAlsDevice && gAlsReport && start_hid_device(gAlsDevice, "TB710FU Ambient Light Sensor")) {
+                __atomic_store_n(&gAlsReady, 1u, __ATOMIC_RELEASE);
+            }
+            gAccelDevice = create_hid_device("TB710FU Accelerometer",
+                                             0x20u /* Sensor */, 0x73u /* Accelerometer 3D */,
+                                             0x17efu, 0x0006u,
+                                             gBuf->accelVtable, kHidAccel);
+            gAccelReport = IOBufferMemoryDescriptor::withCapacity(6u, kIODirectionNone);
+            if (gAccelDevice && gAccelReport && start_hid_device(gAccelDevice, "TB710FU Accelerometer")) {
+                __atomic_store_n(&gAccelReady, 1u, __ATOMIC_RELEASE);
+            }
+        }
+    }
+
     TB710FU_LOG("input: worker done\n");
     thread_terminate(current_thread());
+}
+
+extern "C" bool tb710fu_hid_als_ready(void)
+{
+    return __atomic_load_n(&gAlsReady, __ATOMIC_ACQUIRE) != 0u;
+}
+
+extern "C" void tb710fu_hid_als_report(uint32_t milli_lux)
+{
+    if (!__atomic_load_n(&gAlsReady, __ATOMIC_ACQUIRE) || !gAlsDevice || !gAlsReport || !gBuf)
+        return;
+    if (milli_lux > 100000000u) milli_lux = 100000000u;
+    uint8_t pkt[4] = {
+        (uint8_t)(milli_lux & 0xffu),
+        (uint8_t)((milli_lux >> 8) & 0xffu),
+        (uint8_t)((milli_lux >> 16) & 0xffu),
+        (uint8_t)((milli_lux >> 24) & 0xffu),
+    };
+    if (gSensorHidLock) IOLockLock(gSensorHidLock);
+    (void)submit_report(gAlsDevice, gBuf->alsVtable, gAlsReport, pkt, sizeof(pkt));
+    if (gSensorHidLock) IOLockUnlock(gSensorHidLock);
+}
+
+extern "C" bool tb710fu_hid_accel_ready(void)
+{
+    return __atomic_load_n(&gAccelReady, __ATOMIC_ACQUIRE) != 0u;
+}
+
+extern "C" void tb710fu_hid_accel_report(int16_t gx_mg, int16_t gy_mg, int16_t gz_mg)
+{
+    if (!__atomic_load_n(&gAccelReady, __ATOMIC_ACQUIRE) || !gAccelDevice || !gAccelReport || !gBuf)
+        return;
+    const uint16_t ux = (uint16_t)gx_mg;
+    const uint16_t uy = (uint16_t)gy_mg;
+    const uint16_t uz = (uint16_t)gz_mg;
+    uint8_t pkt[6] = {
+        (uint8_t)(ux & 0xffu), (uint8_t)(ux >> 8),
+        (uint8_t)(uy & 0xffu), (uint8_t)(uy >> 8),
+        (uint8_t)(uz & 0xffu), (uint8_t)(uz >> 8),
+    };
+    if (gSensorHidLock) IOLockLock(gSensorHidLock);
+    (void)submit_report(gAccelDevice, gBuf->accelVtable, gAccelReport, pkt, sizeof(pkt));
+    if (gSensorHidLock) IOLockUnlock(gSensorHidLock);
 }
 
 extern "C" int tb710fu_input_start(void)

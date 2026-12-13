@@ -19,6 +19,8 @@ enum {
 };
 
 void   tb710fu_camera_start(void);
+int    tb710fu_camera_enable(void);
+int    tb710fu_camera_is_enabled(void);
 bool   tb710fu_camera_is_present(uint32_t camIdx);
 int    tb710fu_camera_stream_open(uint32_t camIdx);
 int    tb710fu_camera_stream_grab_yuy2(uint32_t camIdx, uint8_t *dstYuy2, uint32_t *outSeq);

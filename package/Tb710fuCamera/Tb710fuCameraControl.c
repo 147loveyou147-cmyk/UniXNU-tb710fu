@@ -51,6 +51,22 @@ static int tb710fu_cam_orient_sysctl SYSCTL_HANDLER_ARGS
     return tb710fu_camera_set_orient(val);
 }
 
+static int tb710fu_cam_enable_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_camera_is_enabled();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 1) return EINVAL;
+    return tb710fu_camera_enable();
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_cam_enable,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, tb710fu_cam_enable_sysctl, "I", "Bring up TB710FU camera & Virtual UVC on demand (write 1)");
+
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_cam_status,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, tb710fu_cam_status_sysctl, "A", "TB710FU SM8650 camera & UVC status");

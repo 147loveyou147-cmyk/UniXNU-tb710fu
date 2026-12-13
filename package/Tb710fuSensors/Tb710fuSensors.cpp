@@ -76,7 +76,9 @@ struct QrtrPkt {
     uint32_t len;
     uint8_t  data[1200];
 };
-constexpr unsigned kQrtrRingSlots = 32u;
+constexpr unsigned kQrtrRingSlots = 64u;
+constexpr uint32_t kAccelRate20HzBits = 0x41a00000u; // 20.0f Hz
+constexpr uint32_t kGravRate10HzBits  = 0x41200000u; // 10.0f Hz
 
 struct SensorsState {
     uint32_t started = 0;
@@ -107,17 +109,42 @@ struct SensorsState {
     QrtrPkt *qrtrRing = nullptr;
     uint32_t servlocReqs = 0;
     uint32_t servlocAns = 0;
-    // SNS service 400 & ALS state
+    // SNS service 400 & ALS / IMU state
     bool     snsUp = false;
     uint32_t snsNode = 0;
     uint32_t snsPort = 0;
     uint16_t qmiTxn = 1;
+    // Ambient light (on-change)
     bool     suidSent = false;
     bool     suidFound = false;
     SscSuid  alsSuid{};
     bool     subSent = false;
     bool     subAcked = false;
     uint64_t lastReqMs = 0;
+    // Accelerometer ("accel", 20 Hz streaming)
+    bool     accelSuidSent = false;
+    bool     accelSuidFound = false;
+    SscSuid  accelSuid{};
+    bool     accelSubSent = false;
+    uint64_t accelLastReqMs = 0;
+    uint32_t accelEvents = 0;
+    volatile int32_t accelMms2[3] = {0, 0, 0};
+    volatile uint32_t accelValid = 0;
+    // Gravity ("gravity", 10 Hz streaming)
+    bool     gravSuidSent = false;
+    bool     gravSuidFound = false;
+    SscSuid  gravSuid{};
+    bool     gravSubSent = false;
+    uint64_t gravLastReqMs = 0;
+    uint32_t gravEvents = 0;
+    volatile int32_t gravMms2[3] = {0, 0, 0};
+    volatile uint32_t gravValid = 0;
+    // Orientation (0, 90, 180, 270; -1 unavailable)
+    volatile int32_t orientationDeg = -1;
+    // HID bridge sync
+    bool     alsHidSeeded = false;
+    uint32_t alsHidPushes = 0;
+    uint32_t accelHidPushes = 0;
     uint32_t qmiTx = 0;
     uint32_t qmiRxResp = 0;
     uint32_t qmiRxInd = 0;
@@ -183,6 +210,50 @@ static bool floatBitsToMilliLux(uint32_t bits, uint32_t *outMlux)
     if (mlux > 100000000ULL) mlux = 100000000ULL;
     *outMlux = (uint32_t)mlux;
     return true;
+}
+
+// Convert signed IEEE-754 binary32 -> milli-units (e.g. m/s^2 -> milli-m/s^2) using integer-only math.
+static bool floatBitsToMilli(uint32_t bits, int32_t *outMilli)
+{
+    const uint32_t sign = bits >> 31;
+    const uint32_t exp  = (bits >> 23) & 0xffu;
+    const uint32_t frac = bits & 0x7fffffu;
+    if (exp == 0xffu) return false; // NaN or Inf
+    if (exp == 0u) { *outMilli = 0; return true; }
+    const int e = (int)exp - 127;
+    if (e < -12) { *outMilli = 0; return true; }
+    if (e >= 20) { *outMilli = sign ? -1000000 : 1000000; return true; }
+    const uint64_t sig = (UINT64_C(1) << 23) | frac;
+    const uint64_t scaled = sig * 1000ULL;
+    const int shift = 23 - e;
+    uint64_t mag = (shift >= 0) ? ((scaled + (UINT64_C(1) << (shift - 1))) >> shift)
+                                : (scaled << (-shift));
+    if (mag > 1000000ULL) mag = 1000000ULL;
+    *outMilli = sign ? -(int32_t)mag : (int32_t)mag;
+    return true;
+}
+
+static void updateOrientationFromVector(int32_t x, int32_t y)
+{
+    const int32_t ax = x < 0 ? -x : x;
+    const int32_t ay = y < 0 ? -y : y;
+    int32_t deg = __atomic_load_n(&gSens.orientationDeg, __ATOMIC_RELAXED);
+    if (ax > 6500 && ay < 4500) {
+        deg = (x > 0) ? 90 : 270;
+    } else if (ay > 6500 && ax < 4500) {
+        deg = (y > 0) ? 0 : 180;
+    } else if (deg < 0) {
+        deg = 0;
+    }
+    __atomic_store_n(&gSens.orientationDeg, deg, __ATOMIC_RELEASE);
+}
+
+static int16_t mms2ToMilliG(int32_t mms2)
+{
+    int64_t mg = ((int64_t)mms2 * 1000LL) / 9807LL;
+    if (mg > 32767LL) mg = 32767LL;
+    if (mg < -32768LL) mg = -32768LL;
+    return (int16_t)mg;
 }
 
 // ---------------------------------------------------------------------------
@@ -466,13 +537,26 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
         while (ssc_events_next(&evs, &ev) == 1) {
             if (ssc_suid_equal(&evs.suid, &ssc_suid_lookup) && ev.msg_id == SSC_MSG_SUID_EVENT) {
                 SscSuidEvent se{};
-                if (ssc_parse_suid_event(ev.payload, ev.length, &se) == 0 &&
-                    strcmp(se.data_type, "ambient_light") == 0 && se.count > 0) {
-                    gSens.alsSuid = se.suid[0];
-                    gSens.suidFound = true;
-                    printf("TB710FU ALS: found ambient_light SUID %016llx:%016llx (count=%u)\n",
-                           (unsigned long long)gSens.alsSuid.high,
-                           (unsigned long long)gSens.alsSuid.low, se.count);
+                if (ssc_parse_suid_event(ev.payload, ev.length, &se) == 0 && se.count > 0) {
+                    if (strcmp(se.data_type, "ambient_light") == 0) {
+                        gSens.alsSuid = se.suid[0];
+                        gSens.suidFound = true;
+                        printf("TB710FU Sensors: found ambient_light SUID %016llx:%016llx (count=%u)\n",
+                               (unsigned long long)gSens.alsSuid.high,
+                               (unsigned long long)gSens.alsSuid.low, se.count);
+                    } else if (strcmp(se.data_type, "accel") == 0) {
+                        gSens.accelSuid = se.suid[0];
+                        gSens.accelSuidFound = true;
+                        printf("TB710FU Sensors: found accel SUID %016llx:%016llx (count=%u)\n",
+                               (unsigned long long)gSens.accelSuid.high,
+                               (unsigned long long)gSens.accelSuid.low, se.count);
+                    } else if (strcmp(se.data_type, "gravity") == 0) {
+                        gSens.gravSuid = se.suid[0];
+                        gSens.gravSuidFound = true;
+                        printf("TB710FU Sensors: found gravity SUID %016llx:%016llx (count=%u)\n",
+                               (unsigned long long)gSens.gravSuid.high,
+                               (unsigned long long)gSens.gravSuid.low, se.count);
+                    }
                 }
             } else if (gSens.suidFound && ssc_suid_equal(&evs.suid, &gSens.alsSuid) &&
                        ev.msg_id == SSC_MSG_SENSOR_EVENT) {
@@ -485,7 +569,46 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                         gSens.alsEvents++;
                         __atomic_store_n(&gSens.alsLastMlux, (int32_t)mlux, __ATOMIC_RELEASE);
                         tb710fu_backlight_auto_lux(mlux);
+                        if (tb710fu_hid_als_ready()) {
+                            tb710fu_hid_als_report(mlux);
+                            gSens.alsHidSeeded = true;
+                            gSens.alsHidPushes++;
+                        }
                     }
+                }
+            } else if (gSens.accelSuidFound && ssc_suid_equal(&evs.suid, &gSens.accelSuid) &&
+                       ev.msg_id == SSC_MSG_SENSOR_EVENT) {
+                SscSensorEvent se{};
+                int32_t x = 0, y = 0, z = 0;
+                if (ssc_parse_sensor_event(ev.payload, ev.length, &se) == 0 && se.count >= 3 &&
+                    floatBitsToMilli(se.data[0], &x) && floatBitsToMilli(se.data[1], &y) &&
+                    floatBitsToMilli(se.data[2], &z)) {
+                    gSens.accelEvents++;
+                    __atomic_store_n(&gSens.accelMms2[0], x, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gSens.accelMms2[1], y, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gSens.accelMms2[2], z, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gSens.accelValid, 1u, __ATOMIC_RELEASE);
+                    if (!__atomic_load_n(&gSens.gravValid, __ATOMIC_ACQUIRE)) {
+                        updateOrientationFromVector(x, y);
+                    }
+                    if (tb710fu_hid_accel_ready()) {
+                        tb710fu_hid_accel_report(mms2ToMilliG(x), mms2ToMilliG(y), mms2ToMilliG(z));
+                        gSens.accelHidPushes++;
+                    }
+                }
+            } else if (gSens.gravSuidFound && ssc_suid_equal(&evs.suid, &gSens.gravSuid) &&
+                       ev.msg_id == SSC_MSG_SENSOR_EVENT) {
+                SscSensorEvent se{};
+                int32_t x = 0, y = 0, z = 0;
+                if (ssc_parse_sensor_event(ev.payload, ev.length, &se) == 0 && se.count >= 3 &&
+                    floatBitsToMilli(se.data[0], &x) && floatBitsToMilli(se.data[1], &y) &&
+                    floatBitsToMilli(se.data[2], &z)) {
+                    gSens.gravEvents++;
+                    __atomic_store_n(&gSens.gravMms2[0], x, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gSens.gravMms2[1], y, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gSens.gravMms2[2], z, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gSens.gravValid, 1u, __ATOMIC_RELEASE);
+                    updateOrientationFromVector(x, y);
                 }
             }
         }
@@ -521,6 +644,12 @@ static void sscWorker(void *, wait_result_t)
             gSens.suidFound = false;
             gSens.subSent = false;
             gSens.subAcked = false;
+            gSens.accelSuidSent = false;
+            gSens.accelSuidFound = false;
+            gSens.accelSubSent = false;
+            gSens.gravSuidSent = false;
+            gSens.gravSuidFound = false;
+            gSens.gravSubSent = false;
         }
 
         // Drain incoming QRTR packets
@@ -547,12 +676,19 @@ static void sscWorker(void *, wait_result_t)
                 gSens.suidFound = false;
                 gSens.subSent = false;
                 gSens.subAcked = false;
-                printf("TB710FU ALS: SNS_CLIENT_SVC (0x190) announced at %u:%u\n", node, port);
+                gSens.accelSuidSent = false;
+                gSens.accelSuidFound = false;
+                gSens.accelSubSent = false;
+                gSens.gravSuidSent = false;
+                gSens.gravSuidFound = false;
+                gSens.gravSubSent = false;
+                printf("TB710FU Sensors: SNS_CLIENT_SVC (0x190) announced at %u:%u\n", node, port);
             }
         }
 
         const uint64_t now = nowMs();
         if (gSens.snsUp) {
+            // 1. Ambient light (STK6B9X, on-change)
             if (!gSens.suidFound && (!gSens.suidSent || now - gSens.lastReqMs >= 3000u)) {
                 uint8_t suidReq[64];
                 const uint32_t n = ssc_build_suid_req(suidReq, sizeof(suidReq), "ambient_light", 1, 1);
@@ -560,10 +696,60 @@ static void sscWorker(void *, wait_result_t)
                     sendSscRequest(&ssc_suid_lookup, SSC_MSG_SUID_REQ, suidReq, n);
                     gSens.suidSent = true;
                 }
-            } else if (gSens.suidFound && !gSens.subAcked && (!gSens.subSent || now - gSens.lastReqMs >= 3000u)) {
-                // On-change ambient_light subscription (msg 514, empty payload)
+            } else if (gSens.suidFound && gSens.alsEvents == 0u &&
+                       (!gSens.subSent || now - gSens.lastReqMs >= 3000u)) {
                 sendSscRequest(&gSens.alsSuid, SSC_MSG_ON_CHANGE_CONFIG, nullptr, 0);
                 gSens.subSent = true;
+            }
+
+            // 2. Physical 3-axis Accelerometer ("accel", 20 Hz)
+            if (!gSens.accelSuidFound && (!gSens.accelSuidSent || now - gSens.accelLastReqMs >= 3000u)) {
+                uint8_t suidReq[64];
+                const uint32_t n = ssc_build_suid_req(suidReq, sizeof(suidReq), "accel", 1, 1);
+                if (n) {
+                    sendSscRequest(&ssc_suid_lookup, SSC_MSG_SUID_REQ, suidReq, n);
+                    gSens.accelSuidSent = true;
+                    gSens.accelLastReqMs = now;
+                }
+            } else if (gSens.accelSuidFound && gSens.accelEvents == 0u &&
+                       (!gSens.accelSubSent || now - gSens.accelLastReqMs >= 3000u)) {
+                uint8_t cfg[16];
+                const uint32_t n = ssc_build_sensor_config(cfg, sizeof(cfg), kAccelRate20HzBits);
+                if (n) {
+                    sendSscRequest(&gSens.accelSuid, SSC_MSG_SENSOR_CONFIG, cfg, n);
+                    gSens.accelSubSent = true;
+                    gSens.accelLastReqMs = now;
+                }
+            }
+
+            // 3. Fused Gravity Vector ("gravity", 10 Hz)
+            if (!gSens.gravSuidFound && (!gSens.gravSuidSent || now - gSens.gravLastReqMs >= 3000u)) {
+                uint8_t suidReq[64];
+                const uint32_t n = ssc_build_suid_req(suidReq, sizeof(suidReq), "gravity", 1, 1);
+                if (n) {
+                    sendSscRequest(&ssc_suid_lookup, SSC_MSG_SUID_REQ, suidReq, n);
+                    gSens.gravSuidSent = true;
+                    gSens.gravLastReqMs = now;
+                }
+            } else if (gSens.gravSuidFound && gSens.gravEvents == 0u &&
+                       (!gSens.gravSubSent || now - gSens.gravLastReqMs >= 3000u)) {
+                uint8_t cfg[16];
+                const uint32_t n = ssc_build_sensor_config(cfg, sizeof(cfg), kGravRate10HzBits);
+                if (n) {
+                    sendSscRequest(&gSens.gravSuid, SSC_MSG_SENSOR_CONFIG, cfg, n);
+                    gSens.gravSubSent = true;
+                    gSens.gravLastReqMs = now;
+                }
+            }
+        }
+
+        // Seed AppleHIDALS.plugin with the latest lux as soon as the HID device starts
+        if (!gSens.alsHidSeeded && tb710fu_hid_als_ready()) {
+            const int32_t mlux = __atomic_load_n(&gSens.alsLastMlux, __ATOMIC_ACQUIRE);
+            if (mlux >= 0) {
+                tb710fu_hid_als_report((uint32_t)mlux);
+                gSens.alsHidSeeded = true;
+                gSens.alsHidPushes++;
             }
         }
 
@@ -612,7 +798,10 @@ extern "C" void tb710fu_sensors_start(void)
     gSens.rpcLink  = tb710fu_power_link_acquire(SSR_CHANNEL, 512u, 16u, &kRpcClient, nullptr);
     gSens.qrtrLink = tb710fu_power_link_acquire("IPCRTR", 1200u, 16u, &kQrtrClient, nullptr);
 
-    tb710fu_backlight_auto_enable(1);
+    // Leave kernel-side auto-brightness disabled by default so macOS CoreBrightness
+    // (via AppleUSBALSService + System Settings -> Displays toggle) owns auto-brightness.
+    // Users can still opt into the kernel loop via sysctl kern.tb710fu_auto_brightness=1.
+    tb710fu_backlight_auto_enable(0);
 
     thread_t t1 = nullptr, t2 = nullptr;
     if (kernel_thread_start(rpcWorker, nullptr, &t1) == KERN_SUCCESS) thread_deallocate(t1);
@@ -624,6 +813,29 @@ extern "C" int32_t tb710fu_als_get_mlux(void)
     return __atomic_load_n(&gSens.alsLastMlux, __ATOMIC_ACQUIRE);
 }
 
+extern "C" int tb710fu_accel_get_mms2(int32_t out[3])
+{
+    if (!out || !__atomic_load_n(&gSens.accelValid, __ATOMIC_ACQUIRE)) return -1;
+    out[0] = __atomic_load_n(&gSens.accelMms2[0], __ATOMIC_ACQUIRE);
+    out[1] = __atomic_load_n(&gSens.accelMms2[1], __ATOMIC_ACQUIRE);
+    out[2] = __atomic_load_n(&gSens.accelMms2[2], __ATOMIC_ACQUIRE);
+    return 0;
+}
+
+extern "C" int tb710fu_gravity_get_mms2(int32_t out[3])
+{
+    if (!out || !__atomic_load_n(&gSens.gravValid, __ATOMIC_ACQUIRE)) return -1;
+    out[0] = __atomic_load_n(&gSens.gravMms2[0], __ATOMIC_ACQUIRE);
+    out[1] = __atomic_load_n(&gSens.gravMms2[1], __ATOMIC_ACQUIRE);
+    out[2] = __atomic_load_n(&gSens.gravMms2[2], __ATOMIC_ACQUIRE);
+    return 0;
+}
+
+extern "C" int32_t tb710fu_orientation_get_deg(void)
+{
+    return __atomic_load_n(&gSens.orientationDeg, __ATOMIC_ACQUIRE);
+}
+
 extern "C" size_t tb710fu_sensors_report(char *dst, size_t cap)
 {
     if (!dst || !cap) return 0;
@@ -631,11 +843,16 @@ extern "C" size_t tb710fu_sensors_report(char *dst, size_t cap)
     uint32_t blMlux = 0, blGoal = 0, blCur = 0;
     int32_t blTrim = 0;
     tb710fu_backlight_auto_get_info(&blMlux, &blTrim, &blGoal, &blCur);
+    int32_t acc[3] = {0, 0, 0}, grav[3] = {0, 0, 0};
+    (void)tb710fu_accel_get_mms2(acc);
+    (void)tb710fu_gravity_get_mms2(grav);
     int n = snprintf(dst, cap,
-        "TB710FU ALS: started=%u pack=(st=%d addon=%u bytes=%llu) smmu=0x%x%s%s\n"
+        "TB710FU Sensors: started=%u pack=(st=%d addon=%u bytes=%llu) smmu=0x%x%s%s\n"
         "rpc: ch=%u stage=%d err=%d frame=%s att=%u init=%u rel=%d calls=%u opens=%u miss=%u reads=%u ref=%u%s%s\n"
         "qrtr: ch=%u hello=%u/%u rem=%u servloc=%u/%u sns=%u(%u:%u) tx=%u resp=%u ind=%u\n"
-        "als: suid=%u sub=%u/%u ev=%u mlux=%d raw=0x%08x st=%u auto=%d goal=%u cur=%u trim=%d\n",
+        "als: suid=%u sub=%u/%u ev=%u mlux=%d raw=0x%08x st=%u hid=%u(%u) kauto=%d goal=%u cur=%u trim=%d\n"
+        "accel: suid=%u sub=%u ev=%u mms2=(%d,%d,%d) hid=%u(%u)\n"
+        "gravity: suid=%u sub=%u ev=%u mms2=(%d,%d,%d) orient=%d\n",
         gSens.started, int(__atomic_load_n(&gSens.packState, __ATOMIC_ACQUIRE)),
         unsigned(gSens.packFromAddon), (unsigned long long)gSens.packSize,
         gSens.smmuOkMask, gSens.smmuErr[0] ? " err=" : "", gSens.smmuErr,
@@ -650,7 +867,12 @@ extern "C" size_t tb710fu_sensors_report(char *dst, size_t cap)
         gSens.qmiTx, gSens.qmiRxResp, gSens.qmiRxInd,
         unsigned(gSens.suidFound), unsigned(gSens.subSent), unsigned(gSens.subAcked),
         gSens.alsEvents, int(__atomic_load_n(&gSens.alsLastMlux, __ATOMIC_ACQUIRE)),
-        gSens.alsLastRawBits, gSens.alsLastStatus, tb710fu_backlight_auto_get_enabled(),
-        blGoal, blCur, blTrim);
+        gSens.alsLastRawBits, gSens.alsLastStatus,
+        unsigned(tb710fu_hid_als_ready()), gSens.alsHidPushes,
+        tb710fu_backlight_auto_get_enabled(), blGoal, blCur, blTrim,
+        unsigned(gSens.accelSuidFound), unsigned(gSens.accelSubSent), gSens.accelEvents,
+        acc[0], acc[1], acc[2], unsigned(tb710fu_hid_accel_ready()), gSens.accelHidPushes,
+        unsigned(gSens.gravSuidFound), unsigned(gSens.gravSubSent), gSens.gravEvents,
+        grav[0], grav[1], grav[2], int(__atomic_load_n(&gSens.orientationDeg, __ATOMIC_ACQUIRE)));
     return n > 0 ? (size_t(n) < cap ? size_t(n) : cap - 1) : 0;
 }
