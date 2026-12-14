@@ -892,6 +892,17 @@ extern "C" void native_legacy_frame_colors_observed(const uint32_t *colors, cons
     (void)other;
 }
 
+extern "C" const unsigned native_legacy_request_layout[6];
+static uint64_t gRejectSwapCount = 0;
+static unsigned gLastRejectReason = 0;
+static uint32_t gLastRejectRect0[4] = {};
+static uint32_t gLastRejectRect1[4] = {};
+static uint32_t gLastRejectMasks[3] = {};
+static uint32_t gLastRejectOpts[3] = {};
+static uint32_t gLastRejectDims[2] = {};
+static uint64_t gLastRejectSurfW = 0, gLastRejectSurfH = 0;
+static uint32_t gLastRejectSurfFmt = 0, gLastRejectSurfPlanes = 0;
+
 extern "C" void native_legacy_swap_validation_observed(bool accepted, unsigned reason,
                                                        const void *request, const void *surface)
 {
@@ -912,10 +923,35 @@ extern "C" void native_legacy_swap_validation_observed(bool accepted, unsigned r
                    (unsigned long long)native_legacy_surface_stride(object),
                    (unsigned long long)native_legacy_surface_allocation(object));
         }
-    } else if (!gRejectLogged) {
-        gRejectLogged = true;
-        printf("TB710FU GopDisplay: first swap rejected reason=%u request=%p surface=%p\n",
-               reason, request, surface);
+    } else {
+        gRejectSwapCount = gRejectSwapCount + 1;
+        gLastRejectReason = reason;
+        if (request) {
+            const unsigned char *b = (const unsigned char *)request;
+            memcpy(gLastRejectRect0, b + native_legacy_request_layout[0], sizeof(gLastRejectRect0));
+            memcpy(gLastRejectRect1, b + native_legacy_request_layout[1], sizeof(gLastRejectRect1));
+            memcpy(gLastRejectMasks, b + native_legacy_request_layout[2], sizeof(gLastRejectMasks));
+            memcpy(gLastRejectOpts,  b + native_legacy_request_layout[3], sizeof(gLastRejectOpts));
+            memcpy(gLastRejectDims,  b + native_legacy_request_layout[4], sizeof(gLastRejectDims));
+        }
+        if (surface) {
+            OSObject *object = (OSObject *)const_cast<void *>(surface);
+            gLastRejectSurfW = native_legacy_surface_width(object);
+            gLastRejectSurfH = native_legacy_surface_height(object);
+            gLastRejectSurfFmt = native_legacy_surface_format(object);
+            gLastRejectSurfPlanes = native_legacy_surface_planes(object);
+        }
+        if (!gRejectLogged) {
+            gRejectLogged = true;
+            printf("TB710FU GopDisplay: first swap rejected reason=%u masks=(%x,%x,%x) "
+                   "srect=(%u,%u,%u,%u) drect=(%u,%u,%u,%u) opt=(%x,%x,%x) dims=(%u,%u) surf=%llux%llu\n",
+                   reason, gLastRejectMasks[0], gLastRejectMasks[1], gLastRejectMasks[2],
+                   gLastRejectRect0[0], gLastRejectRect0[1], gLastRejectRect0[2], gLastRejectRect0[3],
+                   gLastRejectRect1[0], gLastRejectRect1[1], gLastRejectRect1[2], gLastRejectRect1[3],
+                   gLastRejectOpts[0], gLastRejectOpts[1], gLastRejectOpts[2],
+                   gLastRejectDims[0], gLastRejectDims[1],
+                   (unsigned long long)gLastRejectSurfW, (unsigned long long)gLastRejectSurfH);
+        }
     }
 }
 
@@ -1975,6 +2011,19 @@ extern "C" void tb710fu_gop_display_report(void)
            native_legacy_formats[3], native_legacy_formats[4], native_legacy_formats[5],
            native_legacy_formats[6], native_legacy_formats[7], native_legacy_formats[8],
            native_legacy_formats[9]);
+    if (gRejectSwapCount) {
+        printf("TB710FU GopDisplay: reject_swap n=%llu reason=%u masks=(%x,%x,%x) "
+               "srect=(%u,%u,%u,%u) drect=(%u,%u,%u,%u) opt=(%x,%x,%x) dims=(%u,%u) "
+               "surf=%llux%llu fmt=%08x p=%u\n",
+               (unsigned long long)gRejectSwapCount, gLastRejectReason,
+               gLastRejectMasks[0], gLastRejectMasks[1], gLastRejectMasks[2],
+               gLastRejectRect0[0], gLastRejectRect0[1], gLastRejectRect0[2], gLastRejectRect0[3],
+               gLastRejectRect1[0], gLastRejectRect1[1], gLastRejectRect1[2], gLastRejectRect1[3],
+               gLastRejectOpts[0], gLastRejectOpts[1], gLastRejectOpts[2],
+               gLastRejectDims[0], gLastRejectDims[1],
+               (unsigned long long)gLastRejectSurfW, (unsigned long long)gLastRejectSurfH,
+               gLastRejectSurfFmt, gLastRejectSurfPlanes);
+    }
     printf("TB710FU GopDisplay: scanout flips=%u mapped=%u mapfail=%u released=%u copies=%u "
            "bootflips=%u gpuwait=%u waitus=%u maxwait=%u long250=%u miss8=%u "
            "surfaces=%u checked=%u\n",
