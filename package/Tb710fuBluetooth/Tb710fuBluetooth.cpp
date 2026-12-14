@@ -1068,8 +1068,8 @@ void btWorker(void *, wait_result_t)
         thread_terminate(current_thread());
         return;
     }
-    /* Wait 7s so USB CDC console is streaming and WCN7850 rails are settled before BT runs. */
-    IOSleep(7000);
+    /* Brief settle for WCN7850 rails / CDC console without delaying Bluetooth bring-up by 7 s. */
+    IOSleep(1000);
     if (!bringUp()) {
         btprintf("bring-up stopped at %s\n", native_tb710fu_bt_text);
         if (native_tb710fu_bt_stats[0] > 0) native_tb710fu_bt_stats[0] = -(int32_t)gCfg.level;
@@ -1190,8 +1190,9 @@ void btWorker(void *, wait_result_t)
                     continue;
                 }
                 if (b == kIbsWakeInd) {
+                    ibsAsleep = false;
                     const uint8_t ack = kIbsWakeAck;
-                    (void)tb_bt_geni_write(&gGeni, &ack, 1u);
+                    (void)tb_bt_geni_write_ignore_cts(&gGeni, &ack, 1u);
                     continue;
                 }
                 if (b == kIbsWakeAck) {
@@ -1222,7 +1223,7 @@ void btWorker(void *, wait_result_t)
     auto ibsEnsureAwake = [&]() -> bool {
         for (unsigned attempt = 0; attempt < 2u && ibsAsleep; ++attempt) {
             const uint8_t wake = kIbsWakeInd;
-            (void)tb_bt_geni_write(&gGeni, &wake, 1u);
+            (void)tb_bt_geni_write_ignore_cts(&gGeni, &wake, 1u);
             const uint64_t dl = nowNs() + 25000000ull; /* 25 ms */
             while (nowNs() < dl && ibsAsleep) {
                 if (!processUartRx(true)) delayUs(200);

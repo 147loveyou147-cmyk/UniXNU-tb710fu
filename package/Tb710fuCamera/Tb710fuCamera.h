@@ -28,6 +28,8 @@ void   tb710fu_camera_stream_close(uint32_t camIdx);
 int    tb710fu_camera_capture_test(int sensorSel);
 int    tb710fu_camera_get_focus(void);
 int    tb710fu_camera_set_focus(int pos);
+int    tb710fu_camera_get_af(void);
+int    tb710fu_camera_set_af(int mode);
 int    tb710fu_camera_get_orient(void);
 int    tb710fu_camera_set_orient(int mask);
 size_t tb710fu_camera_report(char *dst, size_t cap);

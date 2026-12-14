@@ -63,6 +63,24 @@ static int tb710fu_gravity_sysctl SYSCTL_HANDLER_ARGS
     return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
 
+static int tb710fu_gyro_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    int32_t v[3] = {0, 0, 0};
+    char buf[64];
+    int n;
+    if (tb710fu_gyro_get_mrads(v) == 0) {
+        n = snprintf(buf, sizeof(buf), "%d,%d,%d", v[0], v[1], v[2]);
+    } else {
+        n = snprintf(buf, sizeof(buf), "unavailable");
+    }
+    if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+    return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+
 static int tb710fu_orientation_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;
@@ -87,6 +105,10 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_accel,
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_gravity,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, tb710fu_gravity_sysctl, "A", "TB710FU 3-axis gravity vector (x,y,z in milli-m/s^2)");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_gyro,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, tb710fu_gyro_sysctl, "A", "TB710FU 3-axis gyroscope (x,y,z in milli-rad/s)");
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_orientation,
     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,

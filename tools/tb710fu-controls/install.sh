@@ -80,7 +80,7 @@ cat << 'EOF' > /tmp/TB710FUControls.app/Contents/Info.plist
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleVersion</key><string>5</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>LSUIElement</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
@@ -102,7 +102,7 @@ cat << 'EOF' > /tmp/TB710FUControls.app/Contents/PlugIns/TB710FUControlsWidget.a
   <key>CFBundlePackageType</key><string>XPC!</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleVersion</key><string>5</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>NSExtension</key>
   <dict>
@@ -138,6 +138,12 @@ mkdir -p "$HOME/Library/LaunchAgents" /Users/Shared/tb710fu_controls
 chmod 777 /Users/Shared/tb710fu_controls
 if [ ! -f /Users/Shared/tb710fu_controls/autorotate ]; then
   echo 0 > /Users/Shared/tb710fu_controls/autorotate
+fi
+if [ ! -f /Users/Shared/tb710fu_controls/torch ]; then
+  echo 0 > /Users/Shared/tb710fu_controls/torch
+fi
+if [ ! -f /Users/Shared/tb710fu_controls/dtw ]; then
+  echo 1 > /Users/Shared/tb710fu_controls/dtw
 fi
 chmod 666 /Users/Shared/tb710fu_controls/* 2>/dev/null || true
 

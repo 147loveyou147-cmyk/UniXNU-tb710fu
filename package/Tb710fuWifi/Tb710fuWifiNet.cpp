@@ -464,15 +464,20 @@ bool wifi_start(void *self, IOService *provider)
         return false;
     }
 
-    /* Publish IEEE 802.11 medium so SIOCGIFMEDIA reports 802.11. */
+    /* Publish IEEE 802.11 medium and select it so SIOCGIFMEDIA reports ifm_current=IFM_IEEE80211
+     * even before link-up; wifip2pd checks (ifm_current & IFM_NMASK) == IFM_IEEE80211 on attach
+     * and otherwise ignores en0, stalling airportd's WiFiP2PAWDLStateMonitor XPC for 60 s. */
     OSDictionary *media = OSDictionary::withCapacity(1);
     typedef OSObject *(*MedCreateFn)(uint32_t, uint64_t, uint32_t, uint32_t, const char *);
     typedef bool (*MedAddFn)(OSDictionary *, const OSObject *);
     typedef bool (*PubMedFn)(void *, const OSDictionary *);
+    typedef bool (*SetMedFn)(void *, const OSObject *);
     OSObject *auto1g = familyFunc<MedCreateFn>(TB710FU_WIFI_MED_CREATE_VA)(
         kIOMediumIEEE80211Auto, 1000000000ULL, 0, 0, nullptr);
     if (media && auto1g && familyFunc<MedAddFn>(TB710FU_WIFI_MED_ADD_VA)(media, auto1g) &&
         familyFunc<PubMedFn>(TB710FU_WIFI_PUB_MED_VA)(self, media)) {
+        (void)familyFunc<SetMedFn>(TB710FU_WIFI_SET_SEL_MED_VA)(self, auto1g);
+        (void)familyFunc<SetMedFn>(TB710FU_WIFI_SET_CUR_MED_VA)(self, auto1g);
         auto1g->retain();
         obj->medium = auto1g;
     }
@@ -496,7 +501,7 @@ bool wifi_start(void *self, IOService *provider)
     iface->setProperty("IOBuiltin", true);
     iface->setProperty("IOPrimaryInterface", true);
     iface->setProperty("IO80211InterfaceRole", "Infrastructure");
-    iface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd");
+    iface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd,wifip2pd");
     iface->registerService();
     printf("TB710FU WifiNet: IO80211Controller + WiFi interface registered (%p)\n", (void *)iface);
     return true;

@@ -52,6 +52,7 @@ extern "C" ifnet_t sheng_ethernet_ifnet(void);
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
+extern "C" void tb710fu_wifi_scan_retry_disarm(void);
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -384,13 +385,13 @@ void flush_rx() {
   if (gRxHead) {
     mbuf_t packets = gRxHead; const uint32_t count = gRxPendingPackets, bytes = gRxPendingBytes;
     gRxHead = gRxTail = nullptr; gRxPendingPackets = gRxPendingBytes = 0;
-    struct ifnet_stat_increment_param inc{}; inc.packets_in = count; inc.bytes_in = bytes;
     const uint64_t began = rx_now();
-    const errno_t error = ifnet_input(gIf, packets, &inc);
+    const errno_t error = ifnet_input(gIf, packets, nullptr);
     gRxTime.input += rx_now() - began;
     gRxBatches++; if (count > gRxLargestBatch) gRxLargestBatch = count;
     gRxBatchSizes[count >= 64 ? 6 : count >= 32 ? 5 : count >= 16 ? 4 : count >= 8 ? 3 : count >= 4 ? 2 : count >= 2 ? 1 : 0]++;
-    if (error) { gRxErrors += count; gRxLastError = error; } else gRxFrames += count;
+    if (error) { gRxErrors += count; gRxLastError = error; }
+    else { ifnet_stat_increment_in(gIf, count, bytes, 0); gRxFrames += count; }
   }
   // The spare packets of a refill (at most 15) wait for the next batch instead of being freed and allocated again around every
   // batch of a few frames. They are parked where the traffic thread finds them: it frees them when a second passes without a batch.
@@ -479,6 +480,7 @@ const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_l
 int mbuf_read(void *context, size_t offset, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination); }
 void mbuf_release(void *context) { mbuf_freem(static_cast<mbuf_t>(context)); }
 errno_t if_output(ifnet_t, mbuf_t m) {
+  if (!gPower || gLinkSuppressed) { mbuf_freem(m); return 0; }
   size_t length = mbuf_pkthdr_len(m);
   if (length >= 14 && length <= 2000) {
     // The frame's kind, read in place when its first buffer holds all of it (an acknowledgement does).
@@ -593,7 +595,13 @@ int apple80211(bool set, apple80211req &rq) {
       gPower = in[2] != 0;
       gPowerReads = 0;
       log(6, "wifi-net: power set %u (version %u, radios %u)", in[2], in[0], in[1]);
-      if (!gPower) disconnect_user();
+      if (!gPower) {
+        __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+        nw_wifi_status current; nw_wifi_status_get(&current);
+        if (current.state >= NW_STA_AUTH || __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE)) disconnect_user();
+        else { gLinkSuppressed = true; gAssocResult = kAssocFailed; }
+      }
+      else { gLinkSuppressed = false; }
       nw_wifi_power(gPower);
       sheng_wifi_wake();
       post_event(kEvPowerChanged, nullptr, 0);
@@ -617,6 +625,7 @@ int apple80211(bool set, apple80211req &rq) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
         gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+      tb710fu_wifi_scan_retry_disarm();
       gScanning = 1; gScanCursor = 0; gResultsShown = 0;
       int result = nw_wifi_scan(ssidLength && ssidLength <= 32 ? ssid : nullptr, ssidLength <= 32 ? ssidLength : 0);
       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
@@ -650,6 +659,7 @@ int apple80211(bool set, apple80211req &rq) {
       gAssocResult = kAssocPending; gAssocModern = rq.req_len == sizeof(assoc_request27);
       gUserJoin = true; gLinkSuppressed = false;
       __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
+      tb710fu_wifi_scan_retry_disarm();
       log(6, "wifi-net: join: layout %u, ssid length %u, bssid given %d, key length %u cipher %u", rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher);
       gKeyed = hasKey; int r = nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
       if (!r) sheng_wifi_wake();
@@ -741,7 +751,7 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
     // airportd polls this result repeatedly during a join. Keep the first reply, errors and
     // the association completion event. Detailed Wi-Fi tracing keeps every poll available.
     if (type == kAssociateResult && cmd == SIOCGA80211 && !e && !first && !gRxProfile) return e;
-    const bool joinState = type == kAssociate || type == kAssociateResult || type == kAuthType || type == kState || type == kDisassociate;
+    const bool joinState = type == kAssociate || type == kDisassociate || (gRxProfile && (type == kAssociateResult || type == kAuthType || type == kState));
     if (joinState) {
       nw_wifi_status current; visible_status(current);
       log(6, "wifi-net: state op %d %c ret %d sta %u pending %u res %d rssi %d", type,
@@ -749,7 +759,7 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
           __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE), gAssocResult, current.signal_dbm);
     }
     // (uc: through the interface's user client, which hands the caller this result; ioctl: the caller sees -1 and errno)
-    if (shown < 300 || first || joinState) { ++shown; log(6, "wifi-net: request %u: %s type %d %s len %u val %d -> %d (len %u val %d)", shown, ifp == kKernelRequest ? "uc" : "ioctl", type, cmd == SIOCSA80211 ? "set" : "get", len, val, e, rq->req_len, rq->req_val); }
+    if (gRxProfile || shown < 32 || first || joinState) { ++shown; log(6, "wifi-net: request %u: %s type %d %s len %u val %d -> %d (len %u val %d)", shown, ifp == kKernelRequest ? "uc" : "ioctl", type, cmd == SIOCSA80211 ? "set" : "get", len, val, e, rq->req_len, rq->req_val); }
     return e;
   }
   case SIOCGIFMEDIA: {
@@ -941,14 +951,35 @@ void log_busy() {
   log(6, "%s", line);
 }
 
+#if SHENG_WIFI_ETHERNET
+bool gIfAttachPosted;
+void post_if_attached() {
+  if (gIfAttachPosted) return;
+  gIfAttachPosted = true;
+  struct { struct net_event_data data; } payload; memset(&payload, 0, sizeof payload);
+  payload.data.if_family = IFNET_FAMILY_ETHERNET; payload.data.if_unit = 0; snprintf(payload.data.if_name, sizeof payload.data.if_name, "en");
+  struct kev_msg msg; memset(&msg, 0, sizeof msg);
+  msg.vendor_code = KEV_VENDOR_APPLE; msg.kev_class = KEV_NETWORK_CLASS; msg.kev_subclass = KEV_DL_SUBCLASS; msg.event_code = KEV_DL_IF_ATTACHED;
+  msg.dv[0].data_length = sizeof payload; msg.dv[0].data_ptr = &payload;
+  sheng_kev_post(&msg);
+}
+#endif
+
 // While joined, every 10 s: the address, the packet counts and the kinds of traffic (whoever made the join).
 void trafficLog(void *, wait_result_t) {
   uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics);
+#if SHENG_WIFI_ETHERNET
+  while (!gIf) {
+    gIf = sheng_ethernet_ifnet();
+    if (gIf) { post_if_attached(); break; }
+    IOSleep(100);
+  }
+#endif
   for (unsigned second = 1;; ++second) {
     IOSleep(1000); nw_wifi_status st; nw_wifi_status_get(&st);
     age_rx_spares();
 #if SHENG_WIFI_ETHERNET
-    if (!gIf) { gIf = sheng_ethernet_ifnet(); if (!gIf) continue; }
+    if (!gIf) { gIf = sheng_ethernet_ifnet(); if (!gIf) continue; post_if_attached(); }
 #endif
     if (diagnostics && second % 10 == 0) {
       nw_control_stats control{}; nw_wifi_control_stats_get(&control);
@@ -1042,20 +1073,12 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
     return e;
   };
   bool attached = false;
-  for (unsigned waited = 0; !(attached = sheng_ethernet_wifi_attach(ethernet_output, request, kernelRequest)) && waited < 30000; waited += 100) IOSleep(100);
+  for (unsigned waited = 0; !(attached = sheng_ethernet_wifi_attach(ethernet_output, request, kernelRequest)) && waited < 30000; waited += 20) IOSleep(20);
   if (!attached) { log(3, "wifi-net: no Ethernet controller (ethernet=1) to carry the module's frames"); return; }
   gIf = sheng_ethernet_ifnet();
-  for (unsigned waited = 0; !gIf && waited < 3000; waited += 100) {
-    IOSleep(100);
-    gIf = sheng_ethernet_ifnet();
-  }
   if (gIf) {
-    struct { struct net_event_data data; } payload; memset(&payload, 0, sizeof payload);
-    payload.data.if_family = IFNET_FAMILY_ETHERNET; payload.data.if_unit = 0; snprintf(payload.data.if_name, sizeof payload.data.if_name, "en");
-    struct kev_msg msg; memset(&msg, 0, sizeof msg);
-    msg.vendor_code = KEV_VENDOR_APPLE; msg.kev_class = KEV_NETWORK_CLASS; msg.kev_subclass = KEV_DL_SUBCLASS; msg.event_code = KEV_DL_IF_ATTACHED;
-    msg.dv[0].data_length = sizeof payload; msg.dv[0].data_ptr = &payload;
-    sheng_kev_post(&msg);
+    ifnet_set_flags(gIf, IFF_UP, IFF_UP);
+    post_if_attached();
   }
   nw_wifi_set_events(&gEvents);
   { uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);

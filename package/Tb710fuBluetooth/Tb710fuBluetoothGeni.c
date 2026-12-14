@@ -338,12 +338,30 @@ int tb_bt_geni_write(TbBtGeni *geni, const uint8_t *bytes, uint32_t len)
     settle(geni);
     if (rc || (status & (TB_M_CMD_FAILURE | TB_M_CMD_ABORT))) {
         note(geni, "tx-fail", status, len);
-        if (status & (TB_M_CMD_FAILURE | TB_M_CMD_ABORT)) cancel_m(geni);
+        cancel_m(geni);
         fail(geni, rc ? rc : TB_BT_GENI_ERROR);
         return rc ? rc : TB_BT_GENI_ERROR;
     }
     geni->tx_packets++;
     return (int)len;
+}
+
+int tb_bt_geni_write_ignore_cts(TbBtGeni *geni, const uint8_t *bytes, uint32_t len)
+{
+    if (!geni || !geni->ops || (!bytes && len)) return TB_BT_GENI_ARGUMENT;
+    if (!len) return TB_BT_GENI_OK;
+    const uint32_t saved_cfg = rd(geni, TB_UART_TX_TRANS_CFG);
+    const bool need_mask = (saved_cfg & TB_UART_CTS_MASK) == 0u;
+    if (need_mask) {
+        wr(geni, TB_UART_TX_TRANS_CFG, saved_cfg | TB_UART_CTS_MASK);
+        settle(geni);
+    }
+    const int rc = tb_bt_geni_write(geni, bytes, len);
+    if (need_mask && geni->flow) {
+        wr(geni, TB_UART_TX_TRANS_CFG, saved_cfg & ~TB_UART_CTS_MASK);
+        settle(geni);
+    }
+    return rc;
 }
 
 int tb_bt_geni_read(TbBtGeni *geni, uint8_t *out, uint32_t cap, uint32_t *got)

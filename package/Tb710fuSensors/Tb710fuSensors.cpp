@@ -139,6 +139,15 @@ struct SensorsState {
     uint32_t gravEvents = 0;
     volatile int32_t gravMms2[3] = {0, 0, 0};
     volatile uint32_t gravValid = 0;
+    // Gyroscope ("gyro", 20 Hz streaming, milli-rad/s)
+    bool     gyroSuidSent = false;
+    bool     gyroSuidFound = false;
+    SscSuid  gyroSuid{};
+    bool     gyroSubSent = false;
+    uint64_t gyroLastReqMs = 0;
+    uint32_t gyroEvents = 0;
+    volatile int32_t gyroMrads[3] = {0, 0, 0};
+    volatile uint32_t gyroValid = 0;
     // Orientation (0, 90, 180, 270; -1 unavailable)
     volatile int32_t orientationDeg = -1;
     // HID bridge sync
@@ -556,6 +565,12 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                         printf("TB710FU Sensors: found gravity SUID %016llx:%016llx (count=%u)\n",
                                (unsigned long long)gSens.gravSuid.high,
                                (unsigned long long)gSens.gravSuid.low, se.count);
+                    } else if (strcmp(se.data_type, "gyro") == 0) {
+                        gSens.gyroSuid = se.suid[0];
+                        gSens.gyroSuidFound = true;
+                        printf("TB710FU Sensors: found gyro SUID %016llx:%016llx (count=%u)\n",
+                               (unsigned long long)gSens.gyroSuid.high,
+                               (unsigned long long)gSens.gyroSuid.low, se.count);
                     }
                 }
             } else if (gSens.suidFound && ssc_suid_equal(&evs.suid, &gSens.alsSuid) &&
@@ -610,6 +625,19 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                     __atomic_store_n(&gSens.gravValid, 1u, __ATOMIC_RELEASE);
                     updateOrientationFromVector(x, y);
                 }
+            } else if (gSens.gyroSuidFound && ssc_suid_equal(&evs.suid, &gSens.gyroSuid) &&
+                       ev.msg_id == SSC_MSG_SENSOR_EVENT) {
+                SscSensorEvent se{};
+                int32_t x = 0, y = 0, z = 0;
+                if (ssc_parse_sensor_event(ev.payload, ev.length, &se) == 0 && se.count >= 3 &&
+                    floatBitsToMilli(se.data[0], &x) && floatBitsToMilli(se.data[1], &y) &&
+                    floatBitsToMilli(se.data[2], &z)) {
+                    gSens.gyroEvents++;
+                    __atomic_store_n(&gSens.gyroMrads[0], x, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gSens.gyroMrads[1], y, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gSens.gyroMrads[2], z, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gSens.gyroValid, 1u, __ATOMIC_RELEASE);
+                }
             }
         }
     }
@@ -650,6 +678,9 @@ static void sscWorker(void *, wait_result_t)
             gSens.gravSuidSent = false;
             gSens.gravSuidFound = false;
             gSens.gravSubSent = false;
+            gSens.gyroSuidSent = false;
+            gSens.gyroSuidFound = false;
+            gSens.gyroSubSent = false;
         }
 
         // Drain incoming QRTR packets
@@ -682,6 +713,9 @@ static void sscWorker(void *, wait_result_t)
                 gSens.gravSuidSent = false;
                 gSens.gravSuidFound = false;
                 gSens.gravSubSent = false;
+                gSens.gyroSuidSent = false;
+                gSens.gyroSuidFound = false;
+                gSens.gyroSubSent = false;
                 printf("TB710FU Sensors: SNS_CLIENT_SVC (0x190) announced at %u:%u\n", node, port);
             }
         }
@@ -739,6 +773,26 @@ static void sscWorker(void *, wait_result_t)
                     sendSscRequest(&gSens.gravSuid, SSC_MSG_SENSOR_CONFIG, cfg, n);
                     gSens.gravSubSent = true;
                     gSens.gravLastReqMs = now;
+                }
+            }
+
+            // 4. Physical 3-axis Gyroscope ("gyro", 20 Hz, rad/s -> milli-rad/s)
+            if (!gSens.gyroSuidFound && (!gSens.gyroSuidSent || now - gSens.gyroLastReqMs >= 3000u)) {
+                uint8_t suidReq[64];
+                const uint32_t n = ssc_build_suid_req(suidReq, sizeof(suidReq), "gyro", 1, 1);
+                if (n) {
+                    sendSscRequest(&ssc_suid_lookup, SSC_MSG_SUID_REQ, suidReq, n);
+                    gSens.gyroSuidSent = true;
+                    gSens.gyroLastReqMs = now;
+                }
+            } else if (gSens.gyroSuidFound && gSens.gyroEvents == 0u &&
+                       (!gSens.gyroSubSent || now - gSens.gyroLastReqMs >= 3000u)) {
+                uint8_t cfg[16];
+                const uint32_t n = ssc_build_sensor_config(cfg, sizeof(cfg), kAccelRate20HzBits);
+                if (n) {
+                    sendSscRequest(&gSens.gyroSuid, SSC_MSG_SENSOR_CONFIG, cfg, n);
+                    gSens.gyroSubSent = true;
+                    gSens.gyroLastReqMs = now;
                 }
             }
         }
@@ -831,6 +885,15 @@ extern "C" int tb710fu_gravity_get_mms2(int32_t out[3])
     return 0;
 }
 
+extern "C" int tb710fu_gyro_get_mrads(int32_t out[3])
+{
+    if (!out || !__atomic_load_n(&gSens.gyroValid, __ATOMIC_ACQUIRE)) return -1;
+    out[0] = __atomic_load_n(&gSens.gyroMrads[0], __ATOMIC_ACQUIRE);
+    out[1] = __atomic_load_n(&gSens.gyroMrads[1], __ATOMIC_ACQUIRE);
+    out[2] = __atomic_load_n(&gSens.gyroMrads[2], __ATOMIC_ACQUIRE);
+    return 0;
+}
+
 extern "C" int32_t tb710fu_orientation_get_deg(void)
 {
     return __atomic_load_n(&gSens.orientationDeg, __ATOMIC_ACQUIRE);
@@ -843,16 +906,18 @@ extern "C" size_t tb710fu_sensors_report(char *dst, size_t cap)
     uint32_t blMlux = 0, blGoal = 0, blCur = 0;
     int32_t blTrim = 0;
     tb710fu_backlight_auto_get_info(&blMlux, &blTrim, &blGoal, &blCur);
-    int32_t acc[3] = {0, 0, 0}, grav[3] = {0, 0, 0};
+    int32_t acc[3] = {0, 0, 0}, grav[3] = {0, 0, 0}, gyro[3] = {0, 0, 0};
     (void)tb710fu_accel_get_mms2(acc);
     (void)tb710fu_gravity_get_mms2(grav);
+    (void)tb710fu_gyro_get_mrads(gyro);
     int n = snprintf(dst, cap,
         "TB710FU Sensors: started=%u pack=(st=%d addon=%u bytes=%llu) smmu=0x%x%s%s\n"
         "rpc: ch=%u stage=%d err=%d frame=%s att=%u init=%u rel=%d calls=%u opens=%u miss=%u reads=%u ref=%u%s%s\n"
         "qrtr: ch=%u hello=%u/%u rem=%u servloc=%u/%u sns=%u(%u:%u) tx=%u resp=%u ind=%u\n"
         "als: suid=%u sub=%u/%u ev=%u mlux=%d raw=0x%08x st=%u hid=%u(%u) kauto=%d goal=%u cur=%u trim=%d\n"
         "accel: suid=%u sub=%u ev=%u mms2=(%d,%d,%d) hid=%u(%u)\n"
-        "gravity: suid=%u sub=%u ev=%u mms2=(%d,%d,%d) orient=%d\n",
+        "gravity: suid=%u sub=%u ev=%u mms2=(%d,%d,%d) orient=%d\n"
+        "gyro: suid=%u sub=%u ev=%u mrads=(%d,%d,%d)\n",
         gSens.started, int(__atomic_load_n(&gSens.packState, __ATOMIC_ACQUIRE)),
         unsigned(gSens.packFromAddon), (unsigned long long)gSens.packSize,
         gSens.smmuOkMask, gSens.smmuErr[0] ? " err=" : "", gSens.smmuErr,
@@ -873,6 +938,8 @@ extern "C" size_t tb710fu_sensors_report(char *dst, size_t cap)
         unsigned(gSens.accelSuidFound), unsigned(gSens.accelSubSent), gSens.accelEvents,
         acc[0], acc[1], acc[2], unsigned(tb710fu_hid_accel_ready()), gSens.accelHidPushes,
         unsigned(gSens.gravSuidFound), unsigned(gSens.gravSubSent), gSens.gravEvents,
-        grav[0], grav[1], grav[2], int(__atomic_load_n(&gSens.orientationDeg, __ATOMIC_ACQUIRE)));
+        grav[0], grav[1], grav[2], int(__atomic_load_n(&gSens.orientationDeg, __ATOMIC_ACQUIRE)),
+        unsigned(gSens.gyroSuidFound), unsigned(gSens.gyroSubSent), gSens.gyroEvents,
+        gyro[0], gyro[1], gyro[2]);
     return n > 0 ? (size_t(n) < cap ? size_t(n) : cap - 1) : 0;
 }

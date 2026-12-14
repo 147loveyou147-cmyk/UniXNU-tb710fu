@@ -372,6 +372,19 @@ struct CameraState {
     uint32_t streamYMin = 0;
     uint32_t streamYMax = 0;
     volatile int32_t focusPos = 280; // GT9772B DAC 160..560 (220=inf, 480=macro)
+    volatile int32_t afMode = 1;     // 0=manual, 1=auto CDAF
+    uint32_t afState = 0;            // 0=idle, 1=coarse, 2=fine, 3=locked
+    int32_t  afScanPos = 160;
+    int32_t  afScanEnd = 560;
+    int32_t  afScanStep = 40;
+    int32_t  afBestPos = 280;
+    uint32_t afBestSharp = 0;
+    uint32_t afLastSharp = 0;
+    uint32_t afLockSharp = 0;
+    uint32_t afLockLuma = 0;
+    uint32_t afSettle = 0;
+    uint32_t afLockFrames = 0;
+    uint32_t afDriftCnt = 0;
     volatile int32_t orientMask = 7; // bit0=rearH(1) bit1=rearV(1) bit2=frontH(1) bit3=frontV(0) bits4-5=rearBayer bits6-7=frontBayer
     uint32_t arcAddr[4]{};           // mxc, mmcx, mx, MM1
     uint32_t arcNom[4]{};
@@ -888,6 +901,120 @@ static uint32_t cciWriteTable(unsigned master, uint8_t sid7, const CamRegWrite *
             IOSleep(tbl[i].delayMs);
     }
     return fails;
+}
+
+static void stepGt9772bFocus(int32_t *cur, int32_t target)
+{
+    if (target < 0) target = 0;
+    if (target > 1023) target = 1023;
+    int32_t pos = *cur;
+    if (pos < 0 || pos > 1023) pos = target;
+    constexpr int32_t kStep = 32;
+    while (pos != target) {
+        if (pos < target) {
+            pos = (target - pos > kStep) ? (pos + kStep) : target;
+        } else {
+            pos = (pos - target > kStep) ? (pos - kStep) : target;
+        }
+        (void)cciWrite8_16(1u, kRearGt9772Sid, 0x03u, uint16_t(pos));
+        if (pos != target) IOSleep(1);
+    }
+    *cur = pos;
+}
+
+static void startRearAfCoarse()
+{
+    gCam.afState = 1u;
+    gCam.afScanPos = 160;
+    gCam.afScanEnd = 560;
+    gCam.afScanStep = 40;
+    gCam.afBestPos = 280;
+    gCam.afBestSharp = 0u;
+    gCam.afSettle = 2u;
+    gCam.afLockFrames = 0u;
+    gCam.afDriftCnt = 0u;
+    __atomic_store_n(&gCam.focusPos, gCam.afScanPos, __ATOMIC_RELAXED);
+}
+
+static void updateRearAfFromYuy2(const uint8_t *yuy2)
+{
+    if (!gCam.vcmPresent || __atomic_load_n(&gCam.afMode, __ATOMIC_RELAXED) == 0) return;
+
+    // 2-pixel Brenner gradient over center 50% ROI (stride 4 px for low CPU cost)
+    uint64_t gradSum = 0;
+    uint64_t lumaSum = 0;
+    uint32_t count = 0;
+    for (uint32_t y = 180u; y < 540u; y += 4u) {
+        const uint8_t *row  = yuy2 + size_t(y) * kTbCamOutWidth * 2u;
+        const uint8_t *row2 = yuy2 + size_t(y + 2u) * kTbCamOutWidth * 2u;
+        for (uint32_t x = 320u; x < 960u; x += 4u) {
+            const int32_t p  = int32_t(row[x * 2u]);
+            const int32_t dx = p - int32_t(row[(x + 2u) * 2u]);
+            const int32_t dy = p - int32_t(row2[x * 2u]);
+            gradSum += uint64_t(dx * dx + dy * dy);
+            lumaSum += uint64_t(p);
+            ++count;
+        }
+    }
+    if (count == 0u) return;
+    const uint32_t meanLuma = uint32_t(lumaSum / count);
+    const uint32_t denom = meanLuma > 24u ? meanLuma : 24u;
+    const uint32_t sharp = uint32_t((gradSum * 16u) / (uint64_t(count) * denom));
+    gCam.afLastSharp = sharp;
+
+    if (gCam.afState == 0u) {
+        startRearAfCoarse();
+        return;
+    }
+    if (gCam.afState == 1u || gCam.afState == 2u) {
+        if (gCam.afSettle > 0u) {
+            --gCam.afSettle;
+            return;
+        }
+        if (sharp > gCam.afBestSharp) {
+            gCam.afBestSharp = sharp;
+            gCam.afBestPos = gCam.afScanPos;
+        }
+        if (gCam.afScanPos + gCam.afScanStep <= gCam.afScanEnd) {
+            gCam.afScanPos += gCam.afScanStep;
+            gCam.afSettle = 2u;
+            __atomic_store_n(&gCam.focusPos, gCam.afScanPos, __ATOMIC_RELAXED);
+        } else if (gCam.afState == 1u) {
+            // Transition to fine sweep around coarse peak
+            int32_t lo = gCam.afBestPos - 40;
+            int32_t hi = gCam.afBestPos + 40;
+            if (lo < 120) lo = 120;
+            if (hi > 640) hi = 640;
+            gCam.afState = 2u;
+            gCam.afScanPos = lo;
+            gCam.afScanEnd = hi;
+            gCam.afScanStep = 10;
+            gCam.afBestSharp = 0u;
+            gCam.afSettle = 2u;
+            __atomic_store_n(&gCam.focusPos, gCam.afScanPos, __ATOMIC_RELAXED);
+        } else {
+            // Lock at peak DAC
+            gCam.afState = 3u;
+            gCam.afLockSharp = gCam.afBestSharp;
+            gCam.afLockLuma = meanLuma;
+            gCam.afLockFrames = 0u;
+            gCam.afDriftCnt = 0u;
+            __atomic_store_n(&gCam.focusPos, gCam.afBestPos, __ATOMIC_RELAXED);
+        }
+        return;
+    }
+
+    // Locked: monitor for major scene shift to re-trigger CDAF
+    ++gCam.afLockFrames;
+    if (gCam.afLockFrames < 30u) return;
+    const uint32_t lumaDiff = (meanLuma > gCam.afLockLuma) ? (meanLuma - gCam.afLockLuma) : (gCam.afLockLuma - meanLuma);
+    const bool lumaShift = (gCam.afLockLuma > 16u) && (lumaDiff * 5u > gCam.afLockLuma);
+    const bool sharpDrop = (gCam.afLockSharp > 32u) && (sharp * 100u < gCam.afLockSharp * 65u);
+    if (lumaShift || sharpDrop) {
+        if (++gCam.afDriftCnt >= 6u) startRearAfCoarse();
+    } else {
+        gCam.afDriftCnt = 0u;
+    }
 }
 
 static void initGt9772bFocus(int32_t pos)
@@ -1572,8 +1699,7 @@ static void streamCaptureLoop(void *, wait_result_t)
                 if (rear && gCam.vcmPresent) {
                     const int32_t wantFocus = __atomic_load_n(&gCam.focusPos, __ATOMIC_RELAXED);
                     if (wantFocus != lastAppliedFocus) {
-                        (void)cciWrite8_16(1u, kRearGt9772Sid, 0x03u, uint16_t(wantFocus));
-                        lastAppliedFocus = wantFocus;
+                        stepGt9772bFocus(&lastAppliedFocus, wantFocus);
                     }
                 }
             }
@@ -1661,7 +1787,7 @@ static void cameraDmaReserveWorker(void *arg, wait_result_t)
     }
     // Wait for Iris33 boot bring-up to settle before probing camera CCI/SMMU + UVC
     if (arg != nullptr) {
-        IOSleep(15000);
+        IOSleep(8000);
         uint32_t expected = 0;
         if (__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             (void)bringUpSubsysForProbe();
@@ -1821,6 +1947,9 @@ extern "C" int tb710fu_camera_stream_open(uint32_t camIdx)
     wr(ife, 0x0018u, 0x00100010u);
 
     (void)programSensorStreamOn(rear, gCam.streamExpLines, gCam.streamGainCode);
+    if (rear && gCam.vcmPresent && __atomic_load_n(&gCam.afMode, __ATOMIC_RELAXED) != 0) {
+        startRearAfCoarse();
+    }
 
     __atomic_store_n(&gCam.streamStopReq, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gCam.streamThreadExited, false, __ATOMIC_RELEASE);
@@ -1860,6 +1989,7 @@ extern "C" int tb710fu_camera_stream_grab_yuy2(uint32_t camIdx, uint8_t *dstYuy2
     uint8_t *raw = gCam.dmaVa[slot];
     cacheInvalidate(raw, gCam.streamFrameBytes);
     debayerRaw10ToYuy2(raw, gCam.streamW, gCam.streamH, gCam.streamStride, camIdx == kTbCamRear, dstYuy2);
+    if (camIdx == kTbCamRear) updateRearAfFromYuy2(dstYuy2);
     return 0;
 }
 
@@ -1926,7 +2056,27 @@ extern "C" int tb710fu_camera_get_focus(void)
 extern "C" int tb710fu_camera_set_focus(int pos)
 {
     if (pos < 0 || pos > 1023) return EINVAL;
+    __atomic_store_n(&gCam.afMode, 0, __ATOMIC_RELAXED);
+    gCam.afState = 0u;
     __atomic_store_n(&gCam.focusPos, pos, __ATOMIC_RELAXED);
+    return 0;
+}
+
+extern "C" int tb710fu_camera_get_af(void)
+{
+    return __atomic_load_n(&gCam.afMode, __ATOMIC_RELAXED);
+}
+
+extern "C" int tb710fu_camera_set_af(int mode)
+{
+    if (mode < 0 || mode > 2) return EINVAL;
+    if (mode == 0) {
+        __atomic_store_n(&gCam.afMode, 0, __ATOMIC_RELAXED);
+        gCam.afState = 0u;
+    } else {
+        __atomic_store_n(&gCam.afMode, 1, __ATOMIC_RELAXED);
+        if (mode == 2 || gCam.afState == 0u) startRearAfCoarse();
+    }
     return 0;
 }
 
@@ -1949,7 +2099,7 @@ extern "C" size_t tb710fu_camera_report(char *dst, size_t cap)
         "TB710FU camera: stage=%u err=%d rpmh=0x%x smmu=0x%x gdsc=0x%x pll0=0x%x qch=0x%x->0x%x "
         "cpas=0x%x cci0=0x%x csid=0x%x vfe=0x%x "
         "front_gc13a2=(rc=%d sid=0x%02x id=0x%04x irq=0x%x present=%u) "
-        "rear_ov13b10=(rc=%d sid=0x%02x id=0x%06x irq=0x%x present=%u vcm=%u focus=%d)\n"
+        "rear_ov13b10=(rc=%d sid=0x%02x id=0x%06x irq=0x%x present=%u vcm=%u focus=%d af=(m=%d st=%u sh=%u best=%d))\n"
         "stream: active=%u cam=%u seq=%u ok=%u exp=%u gain=0x%x awb=(%u,%u) rgb=(%u,%u,%u) y=(%u..%u) orient=0x%x\n"
         "capture: rc=%d sens=%u %ux%u/%u pa=0x%llx wr_fail=%u sof=%u eof=%u bd=%u pkts=%u "
         "irq=(rx=0x%x rdi=0x%x bus=0x%x) meas=(0x%x,0x%x) vfe=(addr=0x%x ovf=0x%x vio=0x%x) "
@@ -1959,6 +2109,7 @@ extern "C" size_t tb710fu_camera_report(char *dst, size_t cap)
         gCam.frontRc, unsigned(gCam.frontSid), gCam.frontId, gCam.frontIrq, unsigned(gCam.frontPresent),
         gCam.rearRc, unsigned(gCam.rearSid), gCam.rearId, gCam.rearIrq, unsigned(gCam.rearPresent),
         unsigned(gCam.vcmPresent), int(__atomic_load_n(&gCam.focusPos, __ATOMIC_RELAXED)),
+        int(__atomic_load_n(&gCam.afMode, __ATOMIC_RELAXED)), gCam.afState, gCam.afLastSharp, gCam.afBestPos,
         unsigned(gCam.streamActive), gCam.streamCamIdx, gCam.streamSeq, gCam.streamFramesOk,
         gCam.streamExpLines, gCam.streamGainCode, gCam.awbRGain, gCam.awbBGain,
         gCam.streamMeanR, gCam.streamMeanG, gCam.streamMeanB, gCam.streamYMin, gCam.streamYMax,

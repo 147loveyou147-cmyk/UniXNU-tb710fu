@@ -23,7 +23,10 @@ enum {
     kObjMute = 5,
     kObjInStream = 6,
     kObjInVolume = 7,
+    kObjInDataSource = 8,
 };
+
+#define kInDataSourceID 0x696d6963u /* 'imic' - Internal Microphone */
 
 #define kPlugInBundleID "org.unixnu.tb710fu.audio"
 #define kDeviceUID      "Tb710fuSpeakersUID"
@@ -386,6 +389,22 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_
             return true;
         default: traceRefused(addr->mSelector); return false;
         }
+    case kObjInDataSource:
+        switch (addr->mSelector) {
+        case kAudioObjectPropertyBaseClass:
+        case kAudioObjectPropertyClass:
+        case kAudioObjectPropertyOwner:
+        case kAudioObjectPropertyOwnedObjects:
+        case kAudioObjectPropertyName:
+        case kAudioControlPropertyScope:
+        case kAudioControlPropertyElement:
+        case kAudioSelectorControlPropertyCurrentItem:
+        case kAudioSelectorControlPropertyAvailableItems:
+        case kAudioSelectorControlPropertyItemName:
+        case kAudioSelectorControlPropertyItemKind:
+            return true;
+        default: traceRefused(addr->mSelector); return false;
+        }
     default:
         return false;
     }
@@ -405,6 +424,8 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
          addr->mSelector == kAudioLevelControlPropertyDecibelValue)) {
         *out = true;
     } else if (obj == kObjMute && addr->mSelector == kAudioBooleanControlPropertyValue) {
+        *out = true;
+    } else if (obj == kObjInDataSource && addr->mSelector == kAudioSelectorControlPropertyCurrentItem) {
         *out = true;
     } else if (obj == kObjDevice && addr->mSelector == kAudioDevicePropertyNominalSampleRate) {
         *out = true;
@@ -455,12 +476,12 @@ static OSStatus propertySizeFor(AudioObjectID obj, const AudioObjectPropertyAddr
         case kAudioDevicePropertyModelUID: *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
         case kAudioDevicePropertyRelatedDevices: *outSize = sizeof(AudioObjectID); return kAudioHardwareNoError;
         case kAudioObjectPropertyOwnedObjects:
-            *outSize = (addr->mScope == kAudioObjectPropertyScopeInput) ? 2 * sizeof(AudioObjectID)
-                     : (addr->mScope == kAudioObjectPropertyScopeOutput ? 3 * sizeof(AudioObjectID) : 5 * sizeof(AudioObjectID));
+            *outSize = (addr->mScope == kAudioObjectPropertyScopeInput) ? 3 * sizeof(AudioObjectID)
+                     : (addr->mScope == kAudioObjectPropertyScopeOutput ? 3 * sizeof(AudioObjectID) : 6 * sizeof(AudioObjectID));
             return kAudioHardwareNoError;
         case kAudioObjectPropertyControlList:
-            *outSize = (addr->mScope == kAudioObjectPropertyScopeInput) ? sizeof(AudioObjectID)
-                     : (addr->mScope == kAudioObjectPropertyScopeOutput ? 2 * sizeof(AudioObjectID) : 3 * sizeof(AudioObjectID));
+            *outSize = (addr->mScope == kAudioObjectPropertyScopeInput) ? 2 * sizeof(AudioObjectID)
+                     : (addr->mScope == kAudioObjectPropertyScopeOutput ? 2 * sizeof(AudioObjectID) : 4 * sizeof(AudioObjectID));
             return kAudioHardwareNoError;
         case kAudioDevicePropertyStreams:
             *outSize = (addr->mScope == kAudioObjectPropertyScopeGlobal) ? 2 * sizeof(AudioObjectID) : sizeof(AudioObjectID);
@@ -518,6 +539,21 @@ static OSStatus propertySizeFor(AudioObjectID obj, const AudioObjectPropertyAddr
         case kAudioControlPropertyElement:
         case kAudioBooleanControlPropertyValue: *outSize = sizeof(UInt32); return kAudioHardwareNoError;
         case kAudioObjectPropertyName: *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kAudioObjectPropertyOwnedObjects: *outSize = 0; return kAudioHardwareNoError;
+        default: traceRefused(addr->mSelector); return kAudioHardwareUnknownPropertyError;
+        }
+    case kObjInDataSource:
+        switch (addr->mSelector) {
+        case kAudioObjectPropertyBaseClass:
+        case kAudioObjectPropertyClass:
+        case kAudioObjectPropertyOwner:
+        case kAudioControlPropertyScope:
+        case kAudioControlPropertyElement:
+        case kAudioSelectorControlPropertyCurrentItem:
+        case kAudioSelectorControlPropertyAvailableItems:
+        case kAudioSelectorControlPropertyItemKind: *outSize = sizeof(UInt32); return kAudioHardwareNoError;
+        case kAudioObjectPropertyName:
+        case kAudioSelectorControlPropertyItemName: *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
         case kAudioObjectPropertyOwnedObjects: *outSize = 0; return kAudioHardwareNoError;
         default: traceRefused(addr->mSelector); return kAudioHardwareUnknownPropertyError;
         }
@@ -600,20 +636,22 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
         case kAudioDevicePropertyZeroTimeStampPeriod: *(UInt32 *)outData = kRingFrames; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
         case kAudioObjectPropertyOwnedObjects:
             if (addr->mScope == kAudioObjectPropertyScopeInput) {
-                if (inSize < 2 * sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
+                if (inSize < 3 * sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
                 ((AudioObjectID *)outData)[0] = kObjInStream;
                 ((AudioObjectID *)outData)[1] = kObjInVolume;
-                *outSize = 2 * sizeof(AudioObjectID);
+                ((AudioObjectID *)outData)[2] = kObjInDataSource;
+                *outSize = 3 * sizeof(AudioObjectID);
                 return kAudioHardwareNoError;
             }
             if (addr->mScope == kAudioObjectPropertyScopeGlobal) {
-                if (inSize < 5 * sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
+                if (inSize < 6 * sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
                 ((AudioObjectID *)outData)[0] = kObjOutStream;
                 ((AudioObjectID *)outData)[1] = kObjInStream;
                 ((AudioObjectID *)outData)[2] = kObjVolume;
                 ((AudioObjectID *)outData)[3] = kObjMute;
                 ((AudioObjectID *)outData)[4] = kObjInVolume;
-                *outSize = 5 * sizeof(AudioObjectID);
+                ((AudioObjectID *)outData)[5] = kObjInDataSource;
+                *outSize = 6 * sizeof(AudioObjectID);
                 return kAudioHardwareNoError;
             }
             if (inSize < 3 * sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
@@ -624,16 +662,19 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
             return kAudioHardwareNoError;
         case kAudioObjectPropertyControlList:
             if (addr->mScope == kAudioObjectPropertyScopeInput) {
-                *(AudioObjectID *)outData = kObjInVolume;
-                *outSize = sizeof(AudioObjectID);
+                if (inSize < 2 * sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
+                ((AudioObjectID *)outData)[0] = kObjInVolume;
+                ((AudioObjectID *)outData)[1] = kObjInDataSource;
+                *outSize = 2 * sizeof(AudioObjectID);
                 return kAudioHardwareNoError;
             }
             if (addr->mScope == kAudioObjectPropertyScopeGlobal) {
-                if (inSize < 3 * sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
+                if (inSize < 4 * sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
                 ((AudioObjectID *)outData)[0] = kObjVolume;
                 ((AudioObjectID *)outData)[1] = kObjMute;
                 ((AudioObjectID *)outData)[2] = kObjInVolume;
-                *outSize = 3 * sizeof(AudioObjectID);
+                ((AudioObjectID *)outData)[3] = kObjInDataSource;
+                *outSize = 4 * sizeof(AudioObjectID);
                 return kAudioHardwareNoError;
             }
             if (inSize < 2 * sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
@@ -744,6 +785,26 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
             *outSize = sizeof(UInt32); return kAudioHardwareNoError;
         default: return kAudioHardwareUnknownPropertyError;
         }
+    case kObjInDataSource:
+        switch (addr->mSelector) {
+        case kAudioObjectPropertyBaseClass: *(AudioClassID *)outData = kAudioSelectorControlClassID; *outSize = sizeof(AudioClassID); return kAudioHardwareNoError;
+        case kAudioObjectPropertyClass: *(AudioClassID *)outData = kAudioDataSourceControlClassID; *outSize = sizeof(AudioClassID); return kAudioHardwareNoError;
+        case kAudioObjectPropertyOwner: *(AudioObjectID *)outData = kObjDevice; *outSize = sizeof(AudioObjectID); return kAudioHardwareNoError;
+        case kAudioObjectPropertyName: *(CFStringRef *)outData = CFSTR("TB710FU Internal Microphone"); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kAudioObjectPropertyOwnedObjects: *outSize = 0; return kAudioHardwareNoError;
+        case kAudioControlPropertyScope: *(AudioObjectPropertyScope *)outData = kAudioObjectPropertyScopeInput; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
+        case kAudioControlPropertyElement: *(AudioObjectPropertyElement *)outData = kAudioObjectPropertyElementMain; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
+        case kAudioSelectorControlPropertyCurrentItem:
+        case kAudioSelectorControlPropertyAvailableItems:
+            *(UInt32 *)outData = kInDataSourceID; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
+        case kAudioSelectorControlPropertyItemName:
+            if (qSize == sizeof(UInt32) && qData && *(const UInt32 *)qData != kInDataSourceID)
+                return kAudioHardwareIllegalOperationError;
+            *(CFStringRef *)outData = CFSTR("Internal Microphone"); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kAudioSelectorControlPropertyItemKind:
+            *(UInt32 *)outData = 0; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
+        default: return kAudioHardwareUnknownPropertyError;
+        }
     default:
         return kAudioHardwareBadObjectError;
     }
@@ -796,6 +857,10 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
         gMuted = (*(const UInt32 *)inData) ? 1u : 0u;
         callScalar1(kTb710fuAudioSetMute, gMuted);
         pthread_mutex_unlock(&gLock);
+        return kAudioHardwareNoError;
+    }
+    if (obj == kObjInDataSource && addr->mSelector == kAudioSelectorControlPropertyCurrentItem && inSize == sizeof(UInt32)) {
+        if (*(const UInt32 *)inData != kInDataSourceID) return kAudioHardwareIllegalOperationError;
         return kAudioHardwareNoError;
     }
     return kAudioHardwareUnsupportedOperationError;

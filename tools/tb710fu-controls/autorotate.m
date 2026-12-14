@@ -10,7 +10,14 @@ static const char *kDirPath = "/Users/Shared/tb710fu_controls";
 static const char *kRotPath = "/Users/Shared/tb710fu_controls/autorotate";
 static const char *kAlsPath = "/Users/Shared/tb710fu_controls/autobrightness";
 static const char *kAlsReqPath = "/Users/Shared/tb710fu_controls/autobrightness.req";
+static const char *kTorchPath = "/Users/Shared/tb710fu_controls/torch";
+static const char *kTorchReqPath = "/Users/Shared/tb710fu_controls/torch.req";
+static const char *kDtwPath = "/Users/Shared/tb710fu_controls/dtw";
+static const char *kDtwReqPath = "/Users/Shared/tb710fu_controls/dtw.req";
+static const char *kPenPath = "/Users/Shared/tb710fu_controls/pen";
+static const char *kPenReqPath = "/Users/Shared/tb710fu_controls/pen.req";
 static const char *kNotifyName = "com.tb710fu.controls.changed";
+static const int kTorchDefaultMa = 80;
 
 typedef int (*DSIsEnabledFunc)(uint32_t, bool *);
 typedef int (*DSEnableFunc)(uint32_t, bool);
@@ -65,6 +72,81 @@ static void syncAutoBrightness(void) {
     }
 }
 
+static void syncTorch(void) {
+    FILE *rf = fopen(kTorchReqPath, "r");
+    if (rf) {
+        int req = 0;
+        if (fscanf(rf, "%d", &req) == 1) {
+            int ma = req ? kTorchDefaultMa : 0;
+            if (sysctlbyname("kern.tb710fu_torch", NULL, NULL, &ma, sizeof(ma)) == 0) {
+                NSLog(@"tb710fu-autorotate: set Torch -> %d mA", ma);
+            } else {
+                NSLog(@"tb710fu-autorotate: set Torch failed (errno=%d)", errno);
+            }
+        }
+        fclose(rf);
+        unlink(kTorchReqPath);
+    }
+    int curMa = 0;
+    size_t sz = sizeof(curMa);
+    if (sysctlbyname("kern.tb710fu_torch", &curMa, &sz, NULL, 0) == 0) {
+        int active = curMa > 0 ? 1 : 0;
+        if (readFlag(kTorchPath, -1) != active) {
+            writeFlag(kTorchPath, active);
+        }
+    }
+}
+
+static void syncDoubleTapWake(void) {
+    FILE *rf = fopen(kDtwReqPath, "r");
+    if (rf) {
+        int req = 1;
+        if (fscanf(rf, "%d", &req) == 1) {
+            int val = req ? 1 : 0;
+            if (sysctlbyname("kern.tb710fu_double_tap_wake", NULL, NULL, &val, sizeof(val)) == 0) {
+                NSLog(@"tb710fu-autorotate: set DoubleTapWake -> %d", val);
+            } else {
+                NSLog(@"tb710fu-autorotate: set DoubleTapWake failed (errno=%d)", errno);
+            }
+        }
+        fclose(rf);
+        unlink(kDtwReqPath);
+    }
+    int cur = 1;
+    size_t sz = sizeof(cur);
+    if (sysctlbyname("kern.tb710fu_double_tap_wake", &cur, &sz, NULL, 0) == 0) {
+        int active = cur ? 1 : 0;
+        if (readFlag(kDtwPath, -1) != active) {
+            writeFlag(kDtwPath, active);
+        }
+    }
+}
+
+static void syncPen(void) {
+    FILE *rf = fopen(kPenReqPath, "r");
+    if (rf) {
+        int req = 1;
+        if (fscanf(rf, "%d", &req) == 1) {
+            int val = req ? 1 : 0;
+            if (sysctlbyname("kern.tb710fu_pen", NULL, NULL, &val, sizeof(val)) == 0) {
+                NSLog(@"tb710fu-autorotate: set Pen -> %d", val);
+            } else {
+                NSLog(@"tb710fu-autorotate: set Pen failed (errno=%d)", errno);
+            }
+        }
+        fclose(rf);
+        unlink(kPenReqPath);
+    }
+    int cur = 1;
+    size_t sz = sizeof(cur);
+    if (sysctlbyname("kern.tb710fu_pen", &cur, &sz, NULL, 0) == 0) {
+        int active = cur ? 1 : 0;
+        if (readFlag(kPenPath, -1) != active) {
+            writeFlag(kPenPath, active);
+        }
+    }
+}
+
 static int readGravityTargetRotation(void) {
     char buf[64] = {0};
     size_t sz = sizeof(buf) - 1;
@@ -114,6 +196,9 @@ int main(void) {
         chmod(kDirPath, 0777);
         initDisplayServices();
         syncAutoBrightness();
+        syncTorch();
+        syncDoubleTapWake();
+        syncPen();
 
         __block int lastCandidate = -1;
         __block int stableCount = 0;
@@ -128,6 +213,9 @@ int main(void) {
             (void)t;
             @autoreleasepool {
                 syncAutoBrightness();
+                syncTorch();
+                syncDoubleTapWake();
+                syncPen();
                 if (!readFlag(kRotPath, 0)) {
                     lastCandidate = -1;
                     stableCount = 0;

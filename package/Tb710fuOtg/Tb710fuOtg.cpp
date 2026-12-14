@@ -357,6 +357,7 @@ static bool selectPipeClock(volatile uint32_t *qs, bool superspeed)
 }
 
 #include "Tb710fuUsb3Phy.h"
+#include "Tb710fuDp.h"
 
 // DWC_usb31 1.90a has a separate link register bank at 0xd000.
 // Offsets here are relative to the global window at 0xc000.
@@ -437,7 +438,7 @@ bool switchDwc3Role(bool host)
         barrier();
     }
     const int usb3Mode = host ? __atomic_load_n(&gUsb3Requested, __ATOMIC_ACQUIRE) : 0;
-    if (host && usb3Mode > 0) {
+    if (host && usb3Mode > 0 && !DpPhy::gPhy.dpOnly4Lane) {
         // Clear UX_EXIT_PX (bit 27) and SUSPHY (bit 17) before PHY init per Linux dwc3_ss_phy_setup.
         gbl.va[0x2c0 / 4] = gbl.va[0x2c0 / 4] & ~((1u << 27) | (1u << 17));
         barrier();
@@ -1731,6 +1732,48 @@ extern "C" void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uin
     IOLockUnlock(gRoleLock);
 }
 
+extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uint8_t mux_ctrl,
+                                          uint16_t svid, uint8_t pin_assignment,
+                                          uint8_t hpd_state, uint8_t hpd_irq)
+{
+    if (!DpCtrl::gDp.started || !DpCtrl::gDp.lock) {
+        DpCtrl::gDp.port = port;
+        DpCtrl::gDp.orientation = orientation;
+        DpCtrl::gDp.muxCtrl = mux_ctrl;
+        DpCtrl::gDp.svid = svid;
+        DpCtrl::gDp.pinAssignment = pin_assignment;
+        DpCtrl::gDp.hpdState = hpd_state;
+        DpCtrl::gDp.hpdIrq = hpd_irq;
+        DpCtrl::gDp.altNotifyCount++;
+        DpCtrl::gDp.workPending = true;
+        return;
+    }
+    IOLockLock(DpCtrl::gDp.lock);
+    const bool changed = (DpCtrl::gDp.port != port) ||
+                         (DpCtrl::gDp.orientation != orientation) ||
+                         (DpCtrl::gDp.muxCtrl != mux_ctrl) ||
+                         (DpCtrl::gDp.svid != svid) ||
+                         (DpCtrl::gDp.pinAssignment != pin_assignment) ||
+                         (DpCtrl::gDp.hpdState != hpd_state) ||
+                         (hpd_irq != 0u);
+    DpCtrl::gDp.port = port;
+    DpCtrl::gDp.orientation = orientation;
+    DpCtrl::gDp.muxCtrl = mux_ctrl;
+    DpCtrl::gDp.svid = svid;
+    DpCtrl::gDp.pinAssignment = pin_assignment;
+    DpCtrl::gDp.hpdState = hpd_state;
+    DpCtrl::gDp.hpdIrq = hpd_irq;
+    DpCtrl::gDp.altNotifyCount++;
+    if (changed) {
+        if (hpd_irq != 0u) {
+            DpCtrl::gDp.retrainReq = true;
+        }
+        DpCtrl::gDp.workPending = true;
+        IOLockWakeup(DpCtrl::gDp.lock, &DpCtrl::gDp.workPending, false);
+    }
+    IOLockUnlock(DpCtrl::gDp.lock);
+}
+
 extern "C" void tb710fu_otg_start(void)
 {
     uint32_t mode = 1;
@@ -1789,6 +1832,7 @@ extern "C" void tb710fu_otg_start(void)
 
     gRoleLock = IOLockAlloc();
     registerUsb3Control();
+    DpCtrl::start();
     gOtgStage = 5;
     updateHostTelemetry();
 

@@ -50,6 +50,8 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
 extern "C" void _disable_preemption(void);
 extern "C" void _enable_preemption(void);
 extern "C" vm_offset_t tb710fu_cdc_smmu_va(void) __attribute__((weak_import));
+extern "C" int tb710fu_cdc_smmu_settled(void) __attribute__((weak_import));
+extern "C" IOLock *tb710fu_apps_smmu_lock(void) __attribute__((weak_import));
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 /* Same public layout as the other TB710FU drivers, so the merge only adds a weak call. */
@@ -1096,55 +1098,13 @@ bool setupSmmuArena32(uint32_t *bankOut)
     const uint32_t ps = (idr2 >> 4) & 0xfu;
     printf("TB710FU Wifi: smmu va=%p scr0=%08x groups=%u banks=%u pages=%u ps=%u\n",
            ctx, scr0, groups, banks, pages, ps);
-    IOSleep(30);
     if ((scr0 & 1u) || !groups || !banks || ps > 5u || (pages + banks) * 4096u > TB710FU_WIFI_SMMU_BYTES) {
         return false;
     }
 
-    /* Find a free SMR group (or reuse an existing 0x1401 group) and a free context bank (scanning down). */
-    unsigned freeGroup = groups;
-    bool reuseGroup = false;
-    bool bankUsed[128] = {};
-    for (unsigned g = 0; g < groups; ++g) {
-        const uint32_t smr = smmuRead(ctx, 0x800u + 4u * g);
-        if (!(smr & (1u << 31))) {
-            if (freeGroup == groups) {
-                freeGroup = g;
-            }
-            continue;
-        }
-        const uint32_t s2cr = smmuRead(ctx, 0xc00u + 4u * g);
-        if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) < 128u) {
-            bankUsed[s2cr & 0xffu] = true;
-        }
-        if ((smr & 0x7fffffffu) == TB710FU_WIFI_ENDPOINT_SID) {
-            freeGroup = g;
-            reuseGroup = true;
-        }
-    }
-    if (freeGroup >= groups) {
-        printf("TB710FU Wifi: smmu no free SMR group\n");
-        return false;
-    }
-    unsigned bank = 0;
-    for (unsigned cand = (banks > 1u ? banks - 1u : 0u); cand >= 1u; --cand) {
-        if (cand == 4u || bankUsed[cand]) {
-            continue;
-        }
-        const uint32_t sctlr = smmuRead(ctx, (pages + cand) * 4096u);
-        if (sctlr & 1u) {
-            continue;
-        }
-        bank = cand;
-        break;
-    }
-    if (!bank) {
-        printf("TB710FU Wifi: smmu no free context bank\n");
-        return false;
-    }
-
     /* Allocate 3-level ARMv8 4 KiB page tables + 64 MiB Normal-NC (non-contiguous) DMA arena
-     * mapped at 32-bit IOVA 0x98000000..0x9bffffff (matching SM8650 caihong PadWifiDma.inc). */
+     * mapped at 32-bit IOVA 0x98000000..0x9bffffff (matching SM8650 caihong PadWifiDma.inc).
+     * Do this before taking apps_smmu_lock so memory allocation never stalls other SMMU clients. */
     constexpr unsigned kLeaves = (unsigned)(kWifiArenaBytes >> 21);
     constexpr size_t kTableBytes = (2u + kLeaves) * 4096u;
     const IOOptionBits baseOpts = (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryMapperNone;
@@ -1220,6 +1180,54 @@ bool setupSmmuArena32(uint32_t *bankOut)
     }
     cleanToPoc(words, kTableBytes);
 
+    /* Atomically pick an unused SMR group + context bank and bind SID 0x1401 under apps_smmu_lock
+     * so concurrent Audio/Iris/Sensors/Camera probes cannot claim the same bank. */
+    IOLock *smmuLock = tb710fu_apps_smmu_lock ? tb710fu_apps_smmu_lock() : nullptr;
+    if (smmuLock) IOLockLock(smmuLock);
+
+    unsigned freeGroup = groups;
+    bool reuseGroup = false;
+    bool bankUsed[128] = {};
+    for (unsigned g = 0; g < groups; ++g) {
+        const uint32_t smr = smmuRead(ctx, 0x800u + 4u * g);
+        if (!(smr & (1u << 31))) {
+            if (freeGroup == groups) {
+                freeGroup = g;
+            }
+            continue;
+        }
+        const uint32_t s2cr = smmuRead(ctx, 0xc00u + 4u * g);
+        if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) < 128u) {
+            bankUsed[s2cr & 0xffu] = true;
+        }
+        if ((smr & 0x7fffffffu) == TB710FU_WIFI_ENDPOINT_SID) {
+            freeGroup = g;
+            reuseGroup = true;
+        }
+    }
+    if (freeGroup >= groups) {
+        if (smmuLock) IOLockUnlock(smmuLock);
+        printf("TB710FU Wifi: smmu no free SMR group\n");
+        return false;
+    }
+    unsigned bank = 0;
+    for (unsigned cand = (banks > 1u ? banks - 1u : 0u); cand >= 1u; --cand) {
+        if (cand == 4u || bankUsed[cand]) {
+            continue;
+        }
+        const uint32_t sctlr = smmuRead(ctx, (pages + cand) * 4096u);
+        if (sctlr & 1u) {
+            continue;
+        }
+        bank = cand;
+        break;
+    }
+    if (!bank) {
+        if (smmuLock) IOLockUnlock(smmuLock);
+        printf("TB710FU Wifi: smmu no free context bank\n");
+        return false;
+    }
+
     /* Program Stage-1 4 KiB context bank and bind SID 0x1401. */
     const uint32_t cb = (pages + bank) * 4096u;
     smmuWrite(ctx, cb + 0x00u, 0u);
@@ -1239,6 +1247,8 @@ bool setupSmmuArena32(uint32_t *bankOut)
     __asm__ volatile("dsb sy\n\tisb" ::: "memory");
     smmuWrite(ctx, 0xc00u + 4u * freeGroup, bank); /* S2CR: translate via bank */
     smmuWrite(ctx, 0x800u + 4u * freeGroup, (1u << 31) | TB710FU_WIFI_ENDPOINT_SID);
+    const uint32_t sctlrRead = smmuRead(ctx, cb + 0x00u);
+    if (smmuLock) IOLockUnlock(smmuLock);
 
     auto *blocks = static_cast<WifiArena::Block *>(IOMallocData(kArenaBlocks * sizeof(WifiArena::Block)));
     if (!blocks) {
@@ -1258,7 +1268,7 @@ bool setupSmmuArena32(uint32_t *bankOut)
     *bankOut = bank;
     printf("TB710FU Wifi: SMMU Stage-1 64 MiB OK group=%u(reuse=%u) bank=%u iova=0x%08x root=%llx sctlr=%08x\n",
            freeGroup, (unsigned)reuseGroup, bank, kWifiIovaBase,
-           (unsigned long long)root, smmuRead(ctx, cb + 0x00u));
+           (unsigned long long)root, sctlrRead);
     return true;
 }
 
@@ -1383,15 +1393,18 @@ static int wifiScanRetryDue(uint64_t now)
         __atomic_store_n(&gScanRetryAtMs, now + window, __ATOMIC_RELEASE);
         return 0;
     }
-    /* Did the scan this window was waiting on turn up anything? If so the ladder
-     * restarts at its floor and the next retry is not doubled again. */
-    const int found = nw_wifi_bss_count() > 0;
+    /* Once the initial boot scan has populated the BSS list, stop firing
+     * unsolicited 2 s background scans: macOS airportd (via Apple80211) owns
+     * subsequent scans and joins, and an unrequested full-channel scan here
+     * blocks airportd's join for ~1 s while the radio is off-channel. */
+    if (nw_wifi_bss_count() > 0) {
+        __atomic_store_n(&gScanRetryArmed, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
     const int rc = sendCtrlRequest(NW_CONTROL_SCAN);
     if (rc != NW_CONTROL_OK) {
         /* Could not even queue the request: drop back to the floor so a
          * transient control-channel failure cannot stretch the window. */
-        window = kWifiScanBackoffMinMs;
-    } else if (found) {
         window = kWifiScanBackoffMinMs;
     } else {
         window = window * 2u;
@@ -1612,13 +1625,14 @@ int controlStart(void)
 
 int stageAth12k(uint32_t mode)
 {
-    /* Wait 6 s so USB CDC (COM5) is always enumerated and streaming live logs before
-     * Ath12kWifi touches SMMU/DBI/BAR0. */
-    printf("TB710FU Wifi: stageAth12k waiting 6s for CDC console\n");
-    IOSleep(6000);
+    /* Wait only until USB CDC finishes claiming its SMMU bank (typically <200 ms) instead of a fixed 6 s stall. */
+    if (tb710fu_cdc_smmu_settled) {
+        for (unsigned waited = 0; !tb710fu_cdc_smmu_settled() && waited < 2000u; waited += 20u) {
+            IOSleep(20);
+        }
+    }
     printf("TB710FU Wifi: stageAth12k step smmu+arena (bar=%p cfg=%p dbi=%p)\n",
            (void *)gWifi.pci.bar, (void *)gWifi.pci.cfg, (void *)gWifi.pci.dbi);
-    IOSleep(50);
     /* Clear PCI Bus Master while programming apps_smmu (matching SM8650 caihong PadWifiDma.inc). */
     const uint32_t cmdBefore = tb710fu_wifi_pcie_cfg_read(&gWifi.pci, TB710FU_WIFI_PCI_COMMAND);
     tb710fu_wifi_pcie_cfg_write(&gWifi.pci, TB710FU_WIFI_PCI_COMMAND, cmdBefore & ~TB710FU_WIFI_PCI_COMMAND_BUS_MASTER);
@@ -1630,15 +1644,12 @@ int stageAth12k(uint32_t mode)
     native_tb710fu_wifi_stats[11] = (int32_t)smmuBank;
     tb710fu_wifi_pcie_cfg_write(&gWifi.pci, TB710FU_WIFI_PCI_COMMAND,
                                 cmdBefore | TB710FU_WIFI_PCI_COMMAND_MEM_EN | TB710FU_WIFI_PCI_COMMAND_BUS_MASTER);
-    printf("TB710FU Wifi: stageAth12k step caps\n");
-    IOSleep(50);
     if (!findPciCaps()) {
         logText("PCIe/MSI capabilities not found");
         return WIFI_ERR_MHI;
     }
     printf("TB710FU Wifi: stageAth12k step imsi pcieCap=0x%x msiCap=0x%x bar=%p size=0x%x\n",
            gPcieCap, gMsiCap, (void *)gWifi.pci.bar, (unsigned)gWifi.pci.bar0_size);
-    IOSleep(50);
     /* Configure DesignWare iMSI receiver on PCIe0 root port to capture endpoint MSI writes to page 0. */
     if (gWifi.pci.dbi) {
         gWifi.pci.dbi[kDbiMsiAddrLo >> 2] = (uint32_t)gArena.iova;
@@ -1648,7 +1659,6 @@ int stageAth12k(uint32_t mode)
         __asm__ volatile("dsb sy" ::: "memory");
     }
     printf("TB710FU Wifi: stageAth12k step nw_wifi_start\n");
-    IOSleep(50);
 
     static const struct lx_platform plat = {
         pNow, pSleep, pPoll, pLog, pHalt, hAlloc, hFree,
@@ -1921,4 +1931,9 @@ extern "C" void sheng_wifi_wake(void)
      * already running the extra wakeup is a no-op, and a missed wake can only
      * delay a frame by one idle period, never wedge the driver. */
     wifiIdleWake();
+}
+
+extern "C" void tb710fu_wifi_scan_retry_disarm(void)
+{
+    wifiScanBackoffReset();
 }

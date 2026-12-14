@@ -56,6 +56,24 @@ void tb710fu_hid_als_report(uint32_t milli_lux);
 bool tb710fu_hid_accel_ready(void);
 void tb710fu_hid_accel_report(int16_t gx_mg, int16_t gy_mg, int16_t gz_mg);
 
+/* Flip-cover Hall sensor (TLMM GPIO66) and PM8550 rear torch LED (0..200 mA). */
+int tb710fu_cover_is_closed(void);
+int tb710fu_torch_get_ma(void);
+int tb710fu_torch_set_ma(int ma);
+
+/* Double-tap-to-wake enable (0/1). */
+int tb710fu_double_tap_wake_get(void);
+void tb710fu_double_tap_wake_set(int enabled);
+
+/* Active stylus (Lenovo Tab Pen Plus) enable (0/1). */
+int tb710fu_pen_get(void);
+void tb710fu_pen_set(int enabled);
+
+/* Original 3-pin Pogo keyboard/touchpad enable (0/1) and plug state. */
+int tb710fu_pogo_get(void);
+void tb710fu_pogo_set(int enabled);
+int tb710fu_pogo_attached_get(void);
+
 /* COM5 diagnostic report for touch and hardware keys. */
 void tb710fu_input_report(void);
 

@@ -645,8 +645,8 @@ bool startPlatform()
         for (unsigned wait = 0; !tb710fu_cdc_smmu_settled() && wait < 150; ++wait)
             IOSleep(100);
     }
-    /* Give Wi-Fi / Audio SMMU probes a window to finish bank allocation. */
-    IOSleep(4000);
+    /* Short settle window; SMMU bank selection is serialized by tb710fu_apps_smmu_lock. */
+    IOSleep(1000);
 
     if (!mapWindow(v.vpu, kVpu, kVpuSize) || !mapWindow(v.gcc, PAD_IRIS_GCC_BASE, PAD_IRIS_GCC_SIZE) ||
         !mapWindow(v.videocc, PAD_IRIS_CC_BASE, PAD_IRIS_CC_SIZE) ||

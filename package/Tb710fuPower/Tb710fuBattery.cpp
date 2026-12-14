@@ -29,6 +29,7 @@
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
 #include "QcomUcsi.h"
+#include "QcomAltmode.h"
 extern "C" {
 #include "Tb710fuBattmgr.h"
 #include "Tb710fuPowerLink.h"
@@ -40,6 +41,9 @@ extern "C" Tb710fuPowerLink *tb710fu_power_link_acquire(const char *, uint32_t, 
                                                         const Tb710fuPowerLinkClient *, void *) __attribute__((weak_import));
 extern "C" int tb710fu_power_link_send(Tb710fuPowerLink *, const void *, uint32_t) __attribute__((weak_import));
 extern "C" void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uint32_t status) __attribute__((weak_import));
+extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uint8_t mux_ctrl,
+                                          uint16_t svid, uint8_t pin_assignment,
+                                          uint8_t hpd_state, uint8_t hpd_irq) __attribute__((weak_import));
 
 // [0] stage (1 class up, 2 channel registered, 3 channel up, 4 published; negative: the step that failed),
 // [1] percent, [2] mV, [3] mA, [4] temperature (raw hundredths), [5] flags (bit 0 present, 1 external, 2 charging,
@@ -109,6 +113,7 @@ class Tb710fuBattery : public IOPMPowerSource {
     uint32_t refreshes = 0;
     Tb710fuBattmgr bm;
     QcomUcsi ucsi = {};
+    QcomAltmode altmode = {};
     uint32_t ucsiPending = 0;
     bool ucsiEnabled = true;
     uint32_t sdpLimit = 0;
@@ -354,6 +359,9 @@ class Tb710fuBattery : public IOPMPowerSource {
                     uint8_t out[QCOM_UCSI_MAX_MESSAGE];
                     const uint32_t n = ucsi_start(&self->ucsi, out);
                     self->sendUcsi(out, n);
+                    uint8_t amReq[QCOM_ALTMODE_REQ_BYTES];
+                    memset(&self->altmode, 0, sizeof(self->altmode));
+                    (void)tb710fu_power_link_send(self->link, amReq, altmode_enable_request(amReq));
                 }
                 self->refresh->setTimeoutMS(kRefreshMs);
                 printf("TB710FU battery: channel up\n");
@@ -380,6 +388,27 @@ class Tb710fuBattery : public IOPMPowerSource {
             if (!length) break;
             if (length >= 12 && ucsi_get32(data) == QCOM_UCSI_OWNER) {
                 self->receiveUcsi(data, length);
+                continue;
+            }
+            if (length >= 12 && altmode_get32(data) == QCOM_ALTMODE_OWNER) {
+                uint8_t amAck[QCOM_ALTMODE_REQ_BYTES];
+                int changed = 0;
+                const uint32_t n = altmode_receive(&self->altmode, data, length, amAck, &changed);
+                if (n && self->wasUp && self->link) {
+                    (void)tb710fu_power_link_send(self->link, amAck, n);
+                }
+                if (changed) {
+                    printf("TB710FU AltMode: port=%u orient=%u mux=%u svid=0x%04x pin=%u hpd=%u irq=%u (cnt=%u)\n",
+                           self->altmode.port, self->altmode.orientation, self->altmode.mux_ctrl,
+                           self->altmode.svid, self->altmode.pin_assignment,
+                           self->altmode.hpd_state, self->altmode.hpd_irq, self->altmode.notifies);
+                    if (tb710fu_dp_altmode_update) {
+                        tb710fu_dp_altmode_update(self->altmode.port, self->altmode.orientation,
+                                                  self->altmode.mux_ctrl, self->altmode.svid,
+                                                  self->altmode.pin_assignment,
+                                                  self->altmode.hpd_state, self->altmode.hpd_irq);
+                    }
+                }
                 continue;
             }
             const int result = tb710fu_battmgr_receive(&self->bm, data, length);

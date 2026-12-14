@@ -204,6 +204,9 @@ int tb_bt_geni_set_flow(TbBtGeni *geni, bool enabled);
 bool tb_bt_geni_cts(TbBtGeni *geni);
 /* One whole H4 packet of len bytes; returns bytes queued (len) or a TB_BT_GENI_* code. */
 int tb_bt_geni_write(TbBtGeni *geni, const uint8_t *bytes, uint32_t len);
+/* Writes while temporarily masking CTS without altering RFR (for QCA IBS wake/ack bytes when the
+ * controller is asleep and deasserting its RTS/host-CTS). */
+int tb_bt_geni_write_ignore_cts(TbBtGeni *geni, const uint8_t *bytes, uint32_t len);
 /* Reads into a buffer of at least one FIFO word. On success *got is the number
  * of bytes copied. Words that do not fit stay queued for the next read. */
 int tb_bt_geni_read(TbBtGeni *geni, uint8_t *out, uint32_t cap, uint32_t *got);

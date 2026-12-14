@@ -132,6 +132,8 @@ def generate_slots(output):
         f'#define TB710FU_WIFI_MED_CREATE_VA {int(bindings["__ZN15IONetworkMedium6mediumEjyjjPKc"], 16):#x}ULL\n'
         f'#define TB710FU_WIFI_MED_ADD_VA {int(bindings["__ZN15IONetworkMedium9addMediumEP12OSDictionaryPKS_"], 16):#x}ULL\n'
         f'#define TB710FU_WIFI_PUB_MED_VA {int(bindings["__ZN19IONetworkController23publishMediumDictionaryEPK12OSDictionary"], 16):#x}ULL\n'
+        f'#define TB710FU_WIFI_SET_SEL_MED_VA {int(bindings["__ZN19IONetworkController17setSelectedMediumEPK15IONetworkMedium"], 16):#x}ULL\n'
+        f'#define TB710FU_WIFI_SET_CUR_MED_VA {int(bindings["__ZN19IONetworkController16setCurrentMediumEPK15IONetworkMedium"], 16):#x}ULL\n'
     )
     return path
 

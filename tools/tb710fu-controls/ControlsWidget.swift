@@ -7,6 +7,12 @@ private enum TB710FUControlBridge {
     static let rotPath = "/Users/Shared/tb710fu_controls/autorotate"
     static let alsPath = "/Users/Shared/tb710fu_controls/autobrightness"
     static let alsReqPath = "/Users/Shared/tb710fu_controls/autobrightness.req"
+    static let torchPath = "/Users/Shared/tb710fu_controls/torch"
+    static let torchReqPath = "/Users/Shared/tb710fu_controls/torch.req"
+    static let dtwPath = "/Users/Shared/tb710fu_controls/dtw"
+    static let dtwReqPath = "/Users/Shared/tb710fu_controls/dtw.req"
+    static let penPath = "/Users/Shared/tb710fu_controls/pen"
+    static let penReqPath = "/Users/Shared/tb710fu_controls/pen.req"
     static let notifyName = "com.tb710fu.controls.changed" as CFString
 
     private static func readFlag(_ path: String, defaultValue: Bool) -> Bool {
@@ -39,6 +45,33 @@ private enum TB710FUControlBridge {
 
     static func setAutoRotate(_ value: Bool) {
         writeFlag(rotPath, value)
+    }
+
+    static func getTorch() -> Bool {
+        readFlag(torchPath, defaultValue: false)
+    }
+
+    static func setTorch(_ value: Bool) {
+        writeFlag(torchPath, value)
+        writeFlag(torchReqPath, value)
+    }
+
+    static func getDoubleTapWake() -> Bool {
+        readFlag(dtwPath, defaultValue: true)
+    }
+
+    static func setDoubleTapWake(_ value: Bool) {
+        writeFlag(dtwPath, value)
+        writeFlag(dtwReqPath, value)
+    }
+
+    static func getPenEnabled() -> Bool {
+        readFlag(penPath, defaultValue: true)
+    }
+
+    static func setPenEnabled(_ value: Bool) {
+        writeFlag(penPath, value)
+        writeFlag(penReqPath, value)
     }
 }
 
@@ -110,10 +143,115 @@ struct AutoRotateControl: ControlWidget {
     }
 }
 
+struct SetTorchIntent: SetValueIntent {
+    static var title: LocalizedStringResource = "手电筒"
+    @Parameter(title: "开启手电筒")
+    var value: Bool
+
+    func perform() async throws -> some IntentResult {
+        TB710FUControlBridge.setTorch(value)
+        ControlCenter.shared.reloadControls(ofKind: "com.tb710fu.controls.torch")
+        return .result()
+    }
+}
+
+struct TorchValueProvider: ControlValueProvider {
+    var previewValue: Bool { false }
+    func currentValue() async throws -> Bool {
+        TB710FUControlBridge.getTorch()
+    }
+}
+
+struct TorchControl: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(
+            kind: "com.tb710fu.controls.torch",
+            provider: TorchValueProvider()
+        ) { isOn in
+            ControlWidgetToggle("手电筒", isOn: isOn, action: SetTorchIntent()) { active in
+                Label(active ? "开启" : "关闭", systemImage: active ? "flashlight.on.fill" : "flashlight.off.fill")
+            }
+        }
+        .displayName("手电筒")
+        .description("开关 TB710FU 后置闪光灯手电筒")
+    }
+}
+
+struct SetDoubleTapWakeIntent: SetValueIntent {
+    static var title: LocalizedStringResource = "双击亮屏"
+    @Parameter(title: "开启双击亮屏")
+    var value: Bool
+
+    func perform() async throws -> some IntentResult {
+        TB710FUControlBridge.setDoubleTapWake(value)
+        ControlCenter.shared.reloadControls(ofKind: "com.tb710fu.controls.doubletapwake")
+        return .result()
+    }
+}
+
+struct DoubleTapWakeValueProvider: ControlValueProvider {
+    var previewValue: Bool { true }
+    func currentValue() async throws -> Bool {
+        TB710FUControlBridge.getDoubleTapWake()
+    }
+}
+
+struct DoubleTapWakeControl: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(
+            kind: "com.tb710fu.controls.doubletapwake",
+            provider: DoubleTapWakeValueProvider()
+        ) { isOn in
+            ControlWidgetToggle("双击亮屏", isOn: isOn, action: SetDoubleTapWakeIntent()) { active in
+                Label(active ? "开启" : "关闭", systemImage: active ? "hand.tap.fill" : "hand.tap")
+            }
+        }
+        .displayName("双击亮屏")
+        .description("息屏状态下双击屏幕点亮")
+    }
+}
+
+struct SetPenIntent: SetValueIntent {
+    static var title: LocalizedStringResource = "手写笔"
+    @Parameter(title: "开启手写笔")
+    var value: Bool
+
+    func perform() async throws -> some IntentResult {
+        TB710FUControlBridge.setPenEnabled(value)
+        ControlCenter.shared.reloadControls(ofKind: "com.tb710fu.controls.pen")
+        return .result()
+    }
+}
+
+struct PenValueProvider: ControlValueProvider {
+    var previewValue: Bool { true }
+    func currentValue() async throws -> Bool {
+        TB710FUControlBridge.getPenEnabled()
+    }
+}
+
+struct PenControl: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(
+            kind: "com.tb710fu.controls.pen",
+            provider: PenValueProvider()
+        ) { isOn in
+            ControlWidgetToggle("手写笔", isOn: isOn, action: SetPenIntent()) { active in
+                Label(active ? "开启" : "关闭", systemImage: active ? "pencil.tip.crop.circle.fill" : "pencil.slash")
+            }
+        }
+        .displayName("手写笔")
+        .description("开关 Lenovo Tab Pen Plus 主动式手写笔")
+    }
+}
+
 @main
 struct TB710FUControlsBundle: WidgetBundle {
     var body: some Widget {
         AutoBrightnessControl()
         AutoRotateControl()
+        TorchControl()
+        DoubleTapWakeControl()
+        PenControl()
     }
 }

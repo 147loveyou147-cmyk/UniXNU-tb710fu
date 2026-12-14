@@ -40,6 +40,17 @@ static int tb710fu_cam_focus_sysctl SYSCTL_HANDLER_ARGS
     return tb710fu_camera_set_focus(val);
 }
 
+static int tb710fu_cam_af_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_camera_get_af();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    return tb710fu_camera_set_af(val);
+}
+
 static int tb710fu_cam_orient_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;
@@ -78,6 +89,10 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_cam_test,
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_cam_focus,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, tb710fu_cam_focus_sysctl, "I", "TB710FU rear GT9772B VCM focus DAC (0..1023)");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_cam_af,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, tb710fu_cam_af_sysctl, "I", "TB710FU rear CDAF mode (0=manual 1=auto 2=rescan)");
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_cam_orient,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,

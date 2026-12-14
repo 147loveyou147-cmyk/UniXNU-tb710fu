@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // TB710FU macOS 27 OS services bootstrap: AppleKeyStoreState (aks=1 aks-sls=3)
 // plus IOCryptoAcceleratorFamily/IOAESAccelerator ABI probe for pl18 SoftwareAES.
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IONVRAM.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
+#include <IOKit/nvram/IONVRAMController.h>
 #include <libkern/libkern.h>
 #include <libkern/OSKextLib.h>
 #include <mach/kmod.h>
@@ -47,9 +50,164 @@ extern "C" volatile uint32_t native_aes_kat_status;
 extern "C" volatile uint32_t native_aes_registered;
 extern "C" volatile uint32_t native_aes_interface_status;
 
+class Tb710fuRamNVRAMController : public IONVRAMController
+{
+    OSDeclareDefaultStructors(Tb710fuRamNVRAMController);
+
+    uint8_t *fBuf = nullptr;
+    size_t fSize = 0;
+
+public:
+    bool initWithBuffer(const void *initialData, size_t initialLen, size_t bankSize)
+    {
+        if (!IONVRAMController::init() || bankSize == 0) {
+            return false;
+        }
+        fBuf = static_cast<uint8_t *>(IOMallocData(bankSize));
+        if (!fBuf) {
+            return false;
+        }
+        memset(fBuf, 0, bankSize);
+        if (initialData && initialLen) {
+            const size_t n = initialLen < bankSize ? initialLen : bankSize;
+            memcpy(fBuf, initialData, n);
+        }
+        fSize = bankSize;
+        return true;
+    }
+
+    void free() override
+    {
+        if (fBuf) {
+            IOFreeData(fBuf, fSize);
+            fBuf = nullptr;
+            fSize = 0;
+        }
+        IONVRAMController::free();
+    }
+
+    IOReturn select(uint32_t bank) override
+    {
+        return bank == 0 ? kIOReturnSuccess : kIOReturnBadArgument;
+    }
+
+    IOReturn eraseBank() override
+    {
+        if (!fBuf) {
+            return kIOReturnNotReady;
+        }
+        memset(fBuf, 0, fSize);
+        return kIOReturnSuccess;
+    }
+
+    void sync() override {}
+
+    IOReturn read(IOByteCount offset, UInt8 *buffer, IOByteCount length) override
+    {
+        if (!fBuf || !buffer || offset > fSize || length > fSize - offset) {
+            return kIOReturnBadArgument;
+        }
+        memcpy(buffer, fBuf + offset, length);
+        return kIOReturnSuccess;
+    }
+
+    IOReturn write(IOByteCount offset, UInt8 *buffer, IOByteCount length) override
+    {
+        if (!fBuf || !buffer || offset > fSize || length > fSize - offset) {
+            return kIOReturnBadArgument;
+        }
+        memcpy(fBuf + offset, buffer, length);
+        return kIOReturnSuccess;
+    }
+};
+
+OSDefineMetaClassAndStructors(Tb710fuRamNVRAMController, IONVRAMController);
+
 namespace {
 uint32_t gServicesStarted = 0;
 const OSMetaClass *gAesParent = nullptr;
+
+void installRamNvram(IOService *resources)
+{
+    IORegistryEntry *dtRoot = IORegistryEntry::fromPath("/", gIODTPlane);
+    IORegistryEntry *dtOptions = IORegistryEntry::fromPath("/options", gIODTPlane);
+    OSDictionary *nvramMatch = IOService::serviceMatching("IODTNVRAM");
+    IOService *nvramSvc = nvramMatch ? IOService::waitForMatchingService(nvramMatch, 1000000000ULL) : nullptr;
+    if (nvramMatch) {
+        nvramMatch->release();
+    }
+    IODTNVRAM *nvram = OSDynamicCast(IODTNVRAM, nvramSvc);
+
+    /* ArmDTPlatform leaves excludeList() empty ("()"), so IODTPlatformExpert::processTopLevel()
+     * wraps /options in a plain IOPlatformDevice nub and evicts IODTNVRAM from gIODTPlane.
+     * Userspace (nvram, Installer Progress / IASUtilities, airportd) opens IODeviceTree:/options
+     * and gets kIOReturnUnsupported (0xE00002C7). Restore the real IODTNVRAM to /options here
+     * before launchd starts. */
+    if (dtRoot && nvram) {
+        bool replaced = false;
+        if (dtOptions && dtOptions != nvram) {
+            dtOptions->detachFromParent(dtRoot, gIODTPlane);
+            replaced = true;
+        }
+        if (!nvram->inPlane(gIODTPlane)) {
+            nvram->attachToParent(dtRoot, gIODTPlane);
+            nvram->setName("options", gIODTPlane);
+        }
+        printf("TB710FU Services: IODeviceTree:/options restored to IODTNVRAM (%p, replaced=%d)\n",
+               nvram, replaced ? 1 : 0);
+    } else {
+        printf("TB710FU Services: IODTNVRAM restore skipped (dtRoot=%p nvram=%p)\n", dtRoot, nvram);
+    }
+
+    if (nvram && resources) {
+        size_t bankSize = 8192;
+        const void *proxyBytes = nullptr;
+        size_t proxyLen = 0;
+        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+        if (chosen) {
+            if (OSData *sz = OSDynamicCast(OSData, chosen->getProperty("nvram-bank-size"))) {
+                if (sz->getLength() == sizeof(uint32_t)) {
+                    uint32_t v = 0;
+                    memcpy(&v, sz->getBytesNoCopy(), sizeof(v));
+                    if (v >= 4096 && v <= 1048576) {
+                        bankSize = v;
+                    }
+                }
+            }
+            if (OSData *px = OSDynamicCast(OSData, chosen->getProperty("nvram-proxy-data"))) {
+                proxyBytes = px->getBytesNoCopy();
+                proxyLen = px->getLength();
+            }
+        }
+        Tb710fuRamNVRAMController *ctrl = new Tb710fuRamNVRAMController;
+        if (ctrl && ctrl->initWithBuffer(proxyBytes, proxyLen, bankSize)) {
+            ctrl->setName("Tb710fuRamNVRAMController");
+            if (ctrl->attach(resources) && ctrl->start(resources)) {
+                ctrl->registerService();
+                printf("TB710FU Services: RAM NVRAM controller registered (%zu bytes, proxy=%zu)\n",
+                       bankSize, proxyLen);
+            } else {
+                printf("TB710FU Services: RAM NVRAM controller attach/start failed\n");
+            }
+        }
+        if (ctrl) {
+            ctrl->release();
+        }
+        if (chosen) {
+            chosen->release();
+        }
+    }
+
+    if (nvramSvc) {
+        nvramSvc->release();
+    }
+    if (dtOptions) {
+        dtOptions->release();
+    }
+    if (dtRoot) {
+        dtRoot->release();
+    }
+}
 
 int boardHaltRestart(unsigned int type)
 {
@@ -154,6 +312,8 @@ extern "C" void native_tb710fu_services_start(void)
         return;
     }
 
+    installRamNvram(resources);
+
     if (IOService *aks = native_keyevents_allocate()) {
         const char *step = !aks->init() ? "init" : !aks->attach(resources) ? "attach" :
                            !aks->start(resources) ? "start" : nullptr;
@@ -168,7 +328,7 @@ extern "C" void native_tb710fu_services_start(void)
         if (step == nullptr) {
             aks->setProperty("NativeSandboxGrantProcess",
                              "contextstored,ContextStoreAgen,linkd,securityd,trustd,airportd,"
-                             "bluetoothd,wifip2pd,audiomxd,pboard");
+                             "bluetoothd,wifip2pd,audiomxd,pboard,LockScreen");
         }
         printf("TB710FU Services: AppleKeyStore %s\n", step ? step : "started");
     } else {
