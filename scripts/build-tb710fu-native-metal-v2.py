@@ -50,6 +50,8 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0010-argument-encoder-buffer-binding.patch",
     "patches/native-metal/0011-weather-depth-and-arguments.patch",
     "patches/native-metal/0012-vertex-buffer-address-table.patch",
+    "patches/native-metal/0013-a750-promote-fp16-near-subnormal-to-fp32.patch",
+    "patches/native-metal/0014-skip-ubwc-pool-zero-for-private-rt.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

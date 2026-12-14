@@ -1,6 +1,6 @@
 # TB710FU · Native macOS 27.3 on Lenovo Xiaoxin Pad Pro GT
 
-Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) device port bringing native **macOS 27.3 (`26C5035r`, arm64e)** to the **Lenovo Xiaoxin Pad Pro GT (`TB710FU`, Qualcomm Snapdragon 8 Gen 3 / `SM8650Q-AB` 6-core)** — booting directly from internal UFS APFS into a **60/120/144 Hz zero-copy 4-pipe DPU + Adreno 750 NativeMetal** desktop with **5 Gbps USB 3.0 OTG Host**, **Iris33 hardware H.264/HEVC decode**, **four-speaker AudioReach playback**, **STK6B9X auto-brightness**, **native macOS Wi-Fi 7 & Bluetooth**, **Novatek NT36532 touchscreen**, and **ADSP GLINK battery telemetry**.
+Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) device port bringing native **macOS 27.3 (`26C5035r`, arm64e)** to the **Lenovo Xiaoxin Pad Pro GT (`TB710FU`, Qualcomm Snapdragon 8 Gen 3 / `SM8650Q-AB` 6-core)** — booting directly from internal UFS APFS into a **60/120/144 Hz zero-copy 4-pipe DPU + Adreno 750 NativeMetal** desktop with **5 Gbps USB 3.0 OTG Host**, **Iris33 hardware H.264/HEVC decode & encode**, **four-speaker AudioReach playback**, **STK6B9X auto-brightness & gravity auto-rotate**, **on-demand camera**, **native macOS Wi-Fi 7 & Bluetooth**, **Novatek NT36532 touchscreen**, and **ADSP GLINK battery telemetry**.
 
 > **Authoritative compact status**: see [`STATUS.md`](STATUS.md).
 > **Branch policy**: `main` is the release branch; active hardware bring-up and latest verified features live on `dev`.
@@ -13,9 +13,9 @@ Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) device port bringing nativ
 | **SoC** | Qualcomm Snapdragon 8 Gen 3 (`SM8650Q-AB`, 6-core: 1× Cortex-X4 + 3× Cortex-A720 + 2× Cortex-A520) |
 | **GPU** | Qualcomm Adreno 750v2 (`A750`, GMU + HFI + SMMU, coordinated thermal DCVS up to 903 MHz, zero Vulkan / zero Turnip) |
 | **Display** | 11.1" 3200 × 2000 60/120/144 Hz LCD (`lenovo,nt36532-wqhd`), 4-pipe zero-copy DPU direct scanout (`VIG0..3`), dual Silergy SY7758 I2C backlight (`i2c6`/`i2c2` @ `0x2e`) |
-| **Video Decode** | Qualcomm SM8650 Iris33 VPU (`vpu33_4v.mbn`) + Apps SMMU + `VtParavirt` hardware H.264 / HEVC decode (`VTDecompressionSession`) |
+| **Video Codec** | Qualcomm SM8650 Iris33 VPU (`vpu33_4v.mbn`) + Apps SMMU + `VtParavirt` hardware H.264 / HEVC decode & encode (`VTDecompressionSession` / `VTCompressionSession`) |
 | **USB / OTG** | SM8650 DWC3 + QMP USB 3.0 5 Gbps PHY + `AppleUSBXHCI` vtable bridge + UCSI automatic Host/Device role switching (`Tb710fuOtg`) |
-| **Sensors (ALS)** | STK6B9X ambient light sensor via ADSP SSC (`Tb710fuSensors`, FastRPC `sensors.pack` + QRTR `sns_client_api`) |
+| **Sensors (ALS & Accel)** | STK6B9X ambient light & gravity/accelerometer via ADSP SSC (`Tb710fuSensors`, FastRPC `sensors.pack` + QRTR `sns_client_api` + native HID + `TB710FUControls`) |
 | **Touch & Keys** | Novatek NT36532 over QUP1 SE4 SPI (`spi@a90000`, refresh-aligned HID coalescing) + PMK8550/PM8550 SPMI keys + `COM5` virtual HID keyboard (`type <text>`) |
 | **Storage** | Internal UFS (`ufshc@1d84000`, APFS System + persistent writable Data volume) |
 | **Battery & SMC** | PMK8550 + PM8550 via ADSP PAS/GLINK (`IOPMPowerSource` + PMIC-GLINK `AppleSMC`) |
@@ -30,14 +30,14 @@ Every **Hardware Verified** status below reflects actual on-device flash-and-boo
 
 | Subsystem | Stage | Verified Details |
 | --- | --- | --- |
-| **UEFI & XNU Boot** | **Hardware Verified** | Clean-room UEFI + strict prelinked `kernel.macho` (`26C5035r`), `COM5` USB CDC-ACM live console & diagnostic shell (`help`, `ls`, `cat`, `stat`, `ioreg`, `ps`, `disp`, `frame`, `gpu`, `bl`, `input`, `type`, `wifi`, `edl`, `reboot`) |
-| **Internal UFS & APFS** | **Hardware Verified** | Boots from internal UFS APFS System volume with persistent writable Data volume (`autoLoginUser`), Mac App Store / FairPlay (`acm_fastsim=1`, `vmm-hide`), and PlayCover ad-hoc iOS apps (`no-lc=1`) |
-| **CPU EPSS & L3 DVFS** | **Hardware Verified** | `Tb710fuCpuFreq` (`tb710fu-cpufreq=4`) coordinates with GPU thermal telemetry (`d0=2265`, `d1=2956`, `d2=3302`, `d3=2956`, `L3=2035 MHz`) |
+| **UEFI & XNU Boot** | **Hardware Verified** | Clean-room UEFI with native DarwinBoot graphical menu + strict prelinked `kernel.macho` (`26C5035r`, 6 GiB compressor limit, `net.necp.allow_local_network=1`), `COM5` USB CDC-ACM live console & diagnostic shell (`help`, `ls`, `cat`, `stat`, `ioreg`, `ps`, `disp`, `frame`, `gpu`, `bl`, `input`, `type`, `wifi`, `edl`, `reboot`) |
+| **Internal UFS & APFS** | **Hardware Verified** | Boots from internal UFS APFS System volume with persistent writable Data volume (including optional separate Data partition, `autoLoginUser`), Mac App Store / FairPlay (`acm_fastsim=1`, `vmm-hide`), and PlayCover ad-hoc iOS apps (`no-lc=1`) |
+| **CPU EPSS & L3 DVFS** | **Hardware Verified** | `Tb710fuCpuFreq` (`tb710fu-cpufreq=4`) coordinates with GPU thermal telemetry and interactive clock ramp (`d0=2265`, `d1=2956`, `d2=3302`, `d3=2956`, `L3=2035 MHz`) |
 | **60/120/144 Hz Display & DPU** | **Hardware Verified** | Native 3200 × 2000 60/120/144 Hz (`vsync=120`, `fb-gamma=2`, `tb710fu-dpu-scanout=1`, `dpu-scanout=2`), 100% zero-copy 4-pipe DPU direct scanout (`VIG0..3`, `copy=0`, `misses=0`), notch-free ADT |
-| **Adreno 750 GPU (`NativeMetal`)** | **Hardware Verified** | Zero-Vulkan `NativeMetal` (`stage=9/9`, `faults=0/0/0`, DCVS up to `903 MHz`), AIR vertex float reflection, `fs_kill`/`fs_prefetch` cutout fix, dynamic `CADisplayLink` high-refresh unlock (PlayCover Minecraft PE up to 120 FPS) |
-| **Video Decode (`Iris33` + `VtParavirt`)** | **Hardware Verified** | SM8650 Iris33 (`vpu33_4v.mbn`, `phase=2 stage=6 err=0 fault=0 vtpv_rc=1`), end-to-end `VTDecompressionSession` hardware H.264 & HEVC decode (`DecCreate=0 usingHW=1`) |
+| **Adreno 750 GPU (`NativeMetal`)** | **Hardware Verified** | Zero-Vulkan `NativeMetal` (`stage=9/9`, `faults=0/0/0`, DCVS up to `903 MHz`), AIR vertex float reflection, `fs_kill`/`fs_prefetch` cutout fix, CoreImage MSL & reflected argument binding, Weather depth mip views / vertex address table / FP16 near-subnormal → FP32 promotion (raindrop fix), 16×4-aligned linear `IOSurface` GMEM+HW-VSC routing (4.1–4.7× faster multi-draw Weather/WindowServer passes), private-RT UBWC pool zero skip, and dynamic `CADisplayLink` high-refresh unlock (PlayCover Minecraft PE up to 120 FPS) |
+| **Video Codec (`Iris33` + `VtParavirt`)** | **Hardware Verified** | SM8650 Iris33 (`vpu33_4v.mbn`, `phase=2 stage=6 err=0 fault=0 vtpv_rc=1`), end-to-end `VTDecompressionSession` & `VTCompressionSession` hardware H.264 / HEVC decode & encode (QuickTime encoder properties, bounded queues, HEVC prefix SEI, bit-exact `vt-direct=0` copy default, cache-flushed VPU/IOSurface buffers) |
 | **USB 3.0 5 Gbps OTG Host (`Tb710fuOtg`)** | **Hardware Verified** | SM8650 QMP USB 3.0 PHY + DWC3 + `AppleUSBXHCI` vtable bridge (`kern.tb710fu_otg_usb3=8` default, `tb710fu-otg-usb3=0` USB 2.0 fallback); both Type-C orientations enumerate at 5 Gbps in **254 ms**, auto-mount external storage at **89.3–90.1 MB/s** (0 link errors), and cleanly return to `COM5` CDC |
-| **Auto-Brightness (`Tb710fuSensors`)** | **Hardware Verified** | PR #4 (`tb710fu-als=1`) + `sensors.pack` (`/private/var/firmware/qcom/sm8650/xiaoxin/gt/sensors.pack`); FastRPC registry + QRTR SSC (`5:21`) live STK6B9X lux sampling with smooth SY7758 auto-backlight tracking |
+| **Auto-Brightness & Auto-Rotate (`Tb710fuSensors`)** | **Hardware Verified** | FastRPC registry + QRTR SSC (`5:21`) live STK6B9X ALS & gravity/accelerometer (`sensors.pack` at `/private/var/firmware/qcom/sm8650/xiaoxin/gt/sensors.pack`), native CoreBrightness ALS toggle, HID accel, and `TB710FUControls` auto-brightness / auto-rotate companion app |
 | **Wi-Fi 7 (WCN7850)** | **Hardware Verified** | `wifi=5` — native `IO80211Controller` (`Apple80211`) + `unixnu-wpa_supplicant`; connects via macOS Control Center / System Settings (>1 GB traffic, zero drops) |
 | **Bluetooth (WCN7850)** | **Hardware Verified** | `bt=4` — 3 Mbaud <1 s firmware load, QCA IBS, Apple/Broadcom VSC shim, `/dev/cu.BLTH` + native `BlueTool` / `bluetoothd` online via macOS Control Center / System Settings |
 | **Touchscreen & Virtual Keyboard** | **Hardware Verified** | NT36532 SPI (`tb710fu-touch=3`) with refresh-aligned HID coalescing (`touch_hid` −86%), SPMI Power/Vol keys (`tb710fu-keys=1`), and `TB710FU Keyboard` virtual HID (`type <text>` over `COM5`) |
@@ -45,7 +45,7 @@ Every **Hardware Verified** status below reflects actual on-device flash-and-boo
 | **Battery & SMC** | **Hardware Verified** | `Tb710fuAdsp` + `Tb710fuBattery` (`IOPMPowerSource`) + PMIC-GLINK `AppleSMC`, live battery percentage & voltage in menu bar |
 | **Internal Speakers** | **Hardware Verified** | `TB710FU Speakers` native 48 kHz CoreAudio stereo output across all four AW88461 amplifiers (`0x34`–`0x37`) |
 | **Internal Microphone (WCD9395)** | **In Progress (`dev`)** | ADSP PRM votes verified (`status=0`); `swr2` frame-gen and CoreAudio capture HAL bring-up pending |
-| **Camera (`Tb710fuCamera`)** | **Disabled by Default** | PR #4 (GC13A2 / OV13B10 + Virtual UVC 1.1) integrated in source; disabled by default (`tb710fu-cam` omitted) to avoid resource contention with Iris33 hardware video decode |
+| **Camera (`Tb710fuCamera`)** | **Hardware Verified (On-Demand)** | GC13A2 / OV13B10 + Virtual UVC 1.1 with on-demand DMA pre-reserve and automatic enable after Iris33 settle to avoid contention with hardware video codec |
 
 ## Verified Boot-Args & Runtime Assets
 
