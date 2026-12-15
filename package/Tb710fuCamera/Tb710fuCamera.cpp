@@ -9,7 +9,7 @@
 //   - Apps SMMU (0x15000000): Stage-1 bypass for msm_cam_smmu_ife (SID 0x800, 0x820)
 //   - On-demand power management: camera-exclusive LDOs & MCLKs stay OFF whenever idle.
 //   - Shared PMIC LDOs NEVER disabled: ldob11 (DSI display), ldob15 (Wi-Fi/audio), ldoi3 (USB PHYs).
-//   - Gated by boot-arg tb710fu-cam=1 (default off).
+//   - Auto-enabled at boot after Iris33 settles (default on; pass tb710fu-cam=0 to disable).
 //
 // Provenance: SM8650 CamSS bring-up adapted from breezeczz/UniXNU-caihong PadCamera.cpp
 // (BSD-2-Clause-Patent); TB710FU hardware mapping from stock dtbo_18.dts (SM8650Q-AB MTP);
