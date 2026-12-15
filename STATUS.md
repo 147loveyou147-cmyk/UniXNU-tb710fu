@@ -21,7 +21,7 @@
 
 ## Open / Disabled by Default
 
-- **Platform Standby (`3a2b40c`)**: `0025-tb710fu-platform-sleep.patch` + `Tb710fuArmCpu` (`7620b651`) + PON wake filter merged (10/10 offline standby sims PASS); sleep remains disabled on default boot pending live hardware resume verification.
+- **Platform Standby (Enabled by Default, Pending Live Flash Soak)**: `0025-tb710fu-platform-sleep.patch` (with `ml_wait_for_cpu_signal_to_enable` resume deadlock escape) + `Tb710fuArmCpu` (`071fc8e`: SPI boot-core routing, LPI EOIR1/storm handling, 50 ms tick wake without forced 30 s timer) + `Tb710fuInput` PON/Hall-cover wake & `kIOPMSleepNow` auto-sleep (default `platform-sleep=1`; pass `platform-sleep=0` to disable).
 - **Minor Polish**: 60/120→144 Hz single-frame mode-switch flash; dynamic lock-screen green-block investigation; occasional 200 ms frame spikes under heavy 3D camera pans.
 
 ## Branch & Release Baseline

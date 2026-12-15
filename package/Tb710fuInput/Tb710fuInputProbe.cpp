@@ -1888,14 +1888,27 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     auto *root = ::IOService::getPMRootDomain();
     const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE);
     const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
-    if (message == kIOMessageSystemWillPowerOn && (power || cover) && root) {
-        root->claimSystemWakeEvent(root, 1u, cover ? "TB710FU hall cover" : "TB710FU power key");
+    if (message == kIOMessageSystemWillSleep) {
+        (void)tb710fu_backlight_power(false);
+        TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
+                    armcpu_sleep_stats.entries,
+                    (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
+    } else if (message == kIOMessageSystemWillPowerOn && root) {
+        const char *why = cover ? "TB710FU hall cover"
+                                : (power ? "TB710FU power key" : "TB710FU standby wake");
+        root->claimSystemWakeEvent(root, 1u, why);
     } else if (message == kIOMessageSystemHasPoweredOn) {
         const auto &st = armcpu_sleep_stats;
-        TB710FU_LOG("resume entries=%u reason=%u power=%u cover=%u ticks=%u elapsed=%llu cpu_off_failures=%u\n",
-                    st.entries, st.last_reason, power ? 1u : 0u, cover ? 1u : 0u, st.ticks,
-                    (unsigned long long)st.asleep_ticks, st.cpu_off_failures);
-        if ((power || cover) && root) {
+        uint64_t hz = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+        const uint64_t asleepMs = hz ? ((st.asleep_ticks * 1000ull) / hz) : 0ull;
+        TB710FU_LOG("resume entries=%u reason=%u intid=%u power=%u cover=%u ticks=%u asleep_ms=%llu spurious=%u masked=%u cpu_off_failures=%u\n",
+                    st.entries, st.last_reason, st.last_intid, power ? 1u : 0u, cover ? 1u : 0u,
+                    st.ticks, (unsigned long long)asleepMs, st.spurious, st.masked,
+                    st.cpu_off_failures);
+        const bool coverClosedNow = (gCoverPin.va != 0u) &&
+                                    ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
+        if ((power || cover || st.last_reason == 2u) && !coverClosedNow && root) {
             (void)tb710fu_backlight_power(true);
             root->requestUserActive(gKeysDevice, cover ? "HallCover" : "PowerButton");
         }
@@ -1905,8 +1918,12 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
 
 void registerStandby()
 {
-    unsigned enable = 0;
-    if (!PE_parse_boot_argn("platform-sleep", &enable, sizeof(enable)) || enable != 1) return;
+    unsigned enable = 1;
+    (void)PE_parse_boot_argn("platform-sleep", &enable, sizeof(enable));
+    if (enable == 0) {
+        TB710FU_LOG("standby disabled by boot-arg platform-sleep=0\n");
+        return;
+    }
     uint8_t sample = 0;
     if (!gKeys.have_pon || tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &sample) ||
         !::IOService::getPMRootDomain() || armcpu_sleep_register(&gStandbyBoard) != 0 ||
@@ -1915,7 +1932,7 @@ void registerStandby()
         return;
     }
     __atomic_store_n(&tb710fu_wake_ready, 1u, __ATOMIC_RELEASE);
-    TB710FU_LOG("standby ready: PON and timer\n");
+    TB710FU_LOG("standby ready: PON + Hall cover (platform-sleep=1)\n");
 }
 
 void keys_loop(void);
@@ -1946,6 +1963,7 @@ void keys_loop(void)
     uint8_t prevStable = 0u;
     uint64_t pwrDownNs = 0u;
     uint64_t pwrSleepDeadlineNs = 0u;
+    uint64_t sysSleepDeadlineNs = 0u;
     bool pwrSwallowed = false;
     bool releasingWake = false;
     uint64_t holdUntilNs = 0;
@@ -1955,7 +1973,7 @@ void keys_loop(void)
         const uint64_t now = now_ns();
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
-            pwrSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
+            pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
             prevStable = 0;
             pwrSwallowed = false;
             releasingWake = true;
@@ -1968,6 +1986,19 @@ void keys_loop(void)
                 TB710FU_LOG("keys: power short-press -> backlight OFF\n");
                 if (tb710fu_backlight_power(false)) {
                     __atomic_add_fetch(&gKeySleeps, 1u, __ATOMIC_RELAXED);
+                    if (__atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
+                        sysSleepDeadlineNs = now + 1500000000ull;
+                    }
+                }
+            }
+        }
+        if (sysSleepDeadlineNs != 0u && now >= sysSleepDeadlineNs) {
+            sysSleepDeadlineNs = 0u;
+            if (tb710fu_backlight_is_off() &&
+                __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
+                if (auto *root = ::IOService::getPMRootDomain()) {
+                    TB710FU_LOG("standby: requesting IOPMrootDomain sleep (kIOPMSleepNow)\n");
+                    (void)root->receivePowerNotification(kIOPMSleepNow);
                 }
             }
         }
@@ -1996,6 +2027,7 @@ void keys_loop(void)
             if (rising & TB710FU_KEY_SAMPLE_POWER) {
                 __atomic_add_fetch(&gKeyPowerPresses, 1u, __ATOMIC_RELAXED);
                 pwrSleepDeadlineNs = 0u;
+                sysSleepDeadlineNs = 0u;
                 if (tb710fu_backlight_is_off()) {
                     pwrSwallowed = true;
                     TB710FU_LOG("keys: power down (asleep) -> wake + backlight ON\n");
@@ -2059,8 +2091,12 @@ void keys_loop(void)
                                     __atomic_add_fetch(&gCoverCloses, 1u, __ATOMIC_RELAXED);
                                 }
                             }
+                            if (__atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
+                                sysSleepDeadlineNs = now + 1500000000ull;
+                            }
                         } else {
                             pwrSleepDeadlineNs = 0u;
+                            sysSleepDeadlineNs = 0u;
                             if (tb710fu_backlight_is_off()) {
                                 TB710FU_LOG("cover: open (GPIO66=1) -> wake + backlight ON\n");
                                 (void)tb710fu_backlight_power(true);
@@ -2559,7 +2595,8 @@ extern "C" void tb710fu_input_report(void)
 {
     printf("TB710FU Input: touch_ready=%u mode=%u fw=0x%02x buf=0x%06x frames=%u errors=%u contacts=%u last=%u,%u ptr=%u "
            "keys_ready=%u pwr=%u wakes=%u sleeps=%u vol_up=%u vol_down=%u bl_off=%u touch_hid=%u touch_hid_fail=%u "
-           "cover=%d(%u/%u) torch=%dmA dtw=%d(%u) pen=%d(rc=%d,f=%u) pogo=%d(att=%d,uart=%u,rx=%u/%u)\n",
+           "cover=%d(%u/%u) torch=%dmA dtw=%d(%u) pen=%d(rc=%d,f=%u) pogo=%d(att=%d,uart=%u,rx=%u/%u) "
+           "standby=%u(e=%u,p=%u,r=%u,id=%u,sp=%u,cf=%u)\n",
            __atomic_load_n(&gTouchReady, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchSpiMode, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchFwVer, __ATOMIC_RELAXED),
@@ -2592,7 +2629,14 @@ extern "C" void tb710fu_input_report(void)
            tb710fu_pogo_attached_get(),
            gPogoState.uartReady ? 1u : 0u,
            gPogoState.rxFrames,
-           gPogoState.rxErrors);
+           gPogoState.rxErrors,
+           __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_RELAXED),
+           armcpu_sleep_stats.entries,
+           armcpu_sleep_stats.phase,
+           armcpu_sleep_stats.last_reason,
+           armcpu_sleep_stats.last_intid,
+           armcpu_sleep_stats.spurious,
+           armcpu_sleep_stats.cpu_off_failures);
 }
 
 /* ---- entry point used by the boot-time service list ---- */

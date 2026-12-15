@@ -39,7 +39,7 @@ and the interrupt handler's ownership of SIGPdisabled intact.
  		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));
 --- a/osfmk/arm/cpu_common.c
 +++ b/osfmk/arm/cpu_common.c
-@@ -913,6 +913,22 @@
+@@ -913,6 +913,29 @@
  	assert(ml_get_interrupts_enabled());
  	cpu_data_t *cpu_data_ptr = getCpuDatap();
  
@@ -56,6 +56,12 @@ and the interrupt handler's ownership of SIGPdisabled intact.
 +					break;
 +				}
 +			}
++		}
++		if (os_atomic_load(&cpu_data_ptr->cpu_signal, acquire) == SIGPdisabled &&
++		    (os_atomic_load(&cpu_data_ptr->cpu_flags, relaxed) & (InitState | StartedState)) ==
++		    (InitState | StartedState) &&
++		    os_atomic_load(&cpu_data_ptr->cpu_running, relaxed)) {
++			os_atomic_andnot(&cpu_data_ptr->cpu_signal, SIGPdisabled, acq_rel);
 +		}
 +	}
 +#endif

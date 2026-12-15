@@ -75,24 +75,47 @@ def sha(path):
 
 def transform_armcpu(text):
     patches = (
-        # Always arm a deadline in the experimental configuration, even if
-        # PMIC observer reads fail. No change to the default sleep-disabled boot.
+        # Enable platform sleep by default (pass platform-sleep=0 to disable)
+        # without adding bytes to the 1024-byte boot-args budget.
+        ('    unsigned sleep = 0;\n'
+         '    PE_parse_boot_argn ("platform-sleep", &sleep, sizeof (sleep));',
+         '    unsigned sleep = 1;\n'
+         '    PE_parse_boot_argn ("platform-sleep", &sleep, sizeof (sleep));'),
+        # Do not force a 30-second auto-wake deadline when platform-sleep-wake-after
+        # is omitted: TB710FU wakes on PON power key or Hall cover via the virtual timer tick.
         ('    gSleepWakeAfterS = wakeAfter;',
-         '    gSleepWakeAfterS = wakeAfter && wakeAfter <= 86400 ? wakeAfter : 30;'),
-        # No driver owns the shared PMIC interrupt yet. Use the existing
-        # virtual timer to sample PON without acknowledging other APIDs.
-        ('  const uint64_t tickTicks = board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0;',
-         '  const uint64_t tickTicks = board && board->should_wake ? gCounterHz / 50u : 0;'),
+         '    gSleepWakeAfterS = wakeAfter && wakeAfter <= 86400 ? wakeAfter : 0;'),
+        # GICv3 LPIs (INTID >= 8192, e.g. WCN7850 PCIe MSIs) also require EOIR1
+        # after reading IAR1 so active priority drops and does not block timer/wake IRQs.
+        ('  if (id < 1020) { __asm__ volatile ("msr icc_eoir1_el1, %0\\n\\tisb" :: "r" (id) : "memory"); }',
+         '  if (id < 1020 || id >= 8192) { __asm__ volatile ("msr icc_eoir1_el1, %0\\n\\tisb" :: "r" (id) : "memory"); }'),
+        # Allow board->should_wake timer ticks (50 ms / 20 Hz) to arm sleep even when
+        # wake_spi_count == 0 and gSleepWakeAfterS == 0.
+        ('  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER) {\n'
+         '    st.unarmed = st.unarmed + 1;\n'
+         '    st.last_reason = ArmcpuWakeNone;\n'
+         '    st.phase = 5;\n'
+         '    return;\n'
+         '  }\n'
+         '  const uint64_t tickTicks = board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0;',
+         '  const uint64_t tickTicks = board && board->should_wake ? gCounterHz / 20u : 0;\n'
+         '  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER && tickTicks == 0) {\n'
+         '    st.unarmed = st.unarmed + 1;\n'
+         '    st.last_reason = ArmcpuWakeNone;\n'
+         '    st.phase = 5;\n'
+         '    return;\n'
+         '  }'),
         ('        board->tick ();',
          '        if (board->should_wake (kVirtualTimerPpi)) { reason = ArmcpuWakeSource; }'),
         ('      if (event == ArmcpuTimerWake) {',
          '      if (reason == ArmcpuWakeSource) { break; }\n'
          '      if (event == ArmcpuTimerWake) {'),
-        # LPIs are outside the GICD SPI mask. Leave the pending MSI for its
-        # normal driver on resume instead of spinning on HPPIR with IRQs masked.
+        # Let stray PCIe/Wi-Fi LPIs (INTID >= 8192) be acknowledged & counted in the
+        # storm detector instead of immediately aborting sleep on the first beacon.
         ('    if (intid >= 1020) { continue; }',
-         '    if (intid >= 8192) { reason = ArmcpuWakeStorm; break; }\n'
-         '    if (intid >= 1020) { continue; }'),
+         '    if (intid >= 1020 && intid < 8192) { continue; }'),
+        ('      if (armcpu_sleep_armed (keep) || wakeAt != ARMCPU_SLEEP_NEVER) { continue; }',
+         '      if (armcpu_sleep_armed (keep) || wakeAt != ARMCPU_SLEEP_NEVER || tickTicks != 0) { continue; }'),
         # GICv3 LPI dispatch. Origin: fakerUZI/tb710fu-macos
         # patches/armcpu/0001-dispatch-gicv3-lpis.patch (same board). A PCIe MSI
         # on SM8650 arrives as an LPI (INTID >= 8192); the pinned handler treats
@@ -185,7 +208,7 @@ def main():
     driver = tree / 'refer/Tb710fuArmCpu'
     src = driver / 'ArmCpu.cpp'
     revision = subprocess.check_output(['git', '-C', str(driver), 'rev-parse', 'HEAD'], text=True).strip()
-    if revision != '7620b6517dd101e13467d1bf7eb27602ea6b2d2a':
+    if revision != '071fc8efce52268918ce8d839c6a2721ab3d8bbf':
         raise SystemExit('Unexpected ArmCpu revision')
     if not src.is_file():
         raise SystemExit(f'Missing pinned ArmCpu source: {src}')
