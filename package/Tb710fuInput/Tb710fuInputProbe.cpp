@@ -1916,21 +1916,51 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     return kIOReturnSuccess;
 }
 
+int32_t gStandbyFail = 0;
+
 void registerStandby()
 {
     unsigned enable = 1;
     (void)PE_parse_boot_argn("platform-sleep", &enable, sizeof(enable));
     if (enable == 0) {
+        __atomic_store_n(&gStandbyFail, 1, __ATOMIC_RELEASE);
         TB710FU_LOG("standby disabled by boot-arg platform-sleep=0\n");
         return;
     }
-    uint8_t sample = 0;
-    if (!gKeys.have_pon || tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &sample) ||
-        !::IOService::getPMRootDomain() || armcpu_sleep_register(&gStandbyBoard) != 0 ||
-        !registerSleepWakeInterest(standbyNotice, nullptr, nullptr)) {
-        TB710FU_LOG("standby unavailable, retaining sleep-disabled\n");
+    if (!gKeys.have_pon) {
+        __atomic_store_n(&gStandbyFail, 2, __ATOMIC_RELEASE);
+        TB710FU_LOG("standby unavailable (no PON), retaining sleep-disabled\n");
         return;
     }
+    uint8_t sample = 0;
+    const int spmiRc = tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &sample);
+    if (spmiRc != 0) {
+        __atomic_store_n(&gStandbyFail, 3, __ATOMIC_RELEASE);
+        TB710FU_LOG("standby unavailable (spmi rc=%d), retaining sleep-disabled\n", spmiRc);
+        return;
+    }
+    ::IOPMrootDomain *root = ::IOService::getPMRootDomain();
+    for (unsigned wait = 0; !root && wait < 20u; ++wait) {
+        IOSleep(100);
+        root = ::IOService::getPMRootDomain();
+    }
+    if (!root) {
+        __atomic_store_n(&gStandbyFail, 4, __ATOMIC_RELEASE);
+        TB710FU_LOG("standby unavailable (no PMRootDomain), retaining sleep-disabled\n");
+        return;
+    }
+    const int armRc = armcpu_sleep_register(&gStandbyBoard);
+    if (armRc != 0) {
+        __atomic_store_n(&gStandbyFail, 5, __ATOMIC_RELEASE);
+        TB710FU_LOG("standby unavailable (armcpu rc=%d), retaining sleep-disabled\n", armRc);
+        return;
+    }
+    if (!registerSleepWakeInterest(standbyNotice, nullptr, nullptr)) {
+        __atomic_store_n(&gStandbyFail, 6, __ATOMIC_RELEASE);
+        TB710FU_LOG("standby unavailable (interest failed), retaining sleep-disabled\n");
+        return;
+    }
+    __atomic_store_n(&gStandbyFail, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&tb710fu_wake_ready, 1u, __ATOMIC_RELEASE);
     TB710FU_LOG("standby ready: PON + Hall cover (platform-sleep=1)\n");
 }
@@ -2208,6 +2238,7 @@ void keys_start(void)
     memset(gLastKeys, 0, sizeof(gLastKeys));
     gKeysReportSent = false;
 
+    registerStandby();
     if (kernel_thread_start(keys_thread_entry, nullptr, &gKeysThread) != KERN_SUCCESS) {
         TB710FU_LOG("keys: poll thread did not start\n");
         return;
@@ -2215,7 +2246,6 @@ void keys_start(void)
     thread_deallocate(gKeysThread);
     gKeysThread = nullptr;
     __atomic_store_n(&gKeysReady, 1u, __ATOMIC_RELEASE);
-    registerStandby();
     TB710FU_LOG("keys: poll thread running\n");
 
     gKeyboardDevice = create_hid_device("TB710FU Keyboard", 0x01u, 0x06u, 0x17EFu, 0x0004u,
@@ -2595,8 +2625,7 @@ extern "C" void tb710fu_input_report(void)
 {
     printf("TB710FU Input: touch_ready=%u mode=%u fw=0x%02x buf=0x%06x frames=%u errors=%u contacts=%u last=%u,%u ptr=%u "
            "keys_ready=%u pwr=%u wakes=%u sleeps=%u vol_up=%u vol_down=%u bl_off=%u touch_hid=%u touch_hid_fail=%u "
-           "cover=%d(%u/%u) torch=%dmA dtw=%d(%u) pen=%d(rc=%d,f=%u) pogo=%d(att=%d,uart=%u,rx=%u/%u) "
-           "standby=%u(e=%u,p=%u,r=%u,id=%u,sp=%u,cf=%u)\n",
+           "cover=%d(%u/%u) torch=%dmA dtw=%d(%u) pen=%d(rc=%d,f=%u) pogo=%d(att=%d,uart=%u,rx=%u/%u)\n",
            __atomic_load_n(&gTouchReady, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchSpiMode, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchFwVer, __ATOMIC_RELAXED),
@@ -2629,13 +2658,17 @@ extern "C" void tb710fu_input_report(void)
            tb710fu_pogo_attached_get(),
            gPogoState.uartReady ? 1u : 0u,
            gPogoState.rxFrames,
-           gPogoState.rxErrors,
+           gPogoState.rxErrors);
+    printf("TB710FU Standby: ready=%u fail=%d entries=%u phase=%u reason=%u intid=%u ticks=%u sp=%u masked=%u cf=%u\n",
            __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_RELAXED),
+           (int)__atomic_load_n(&gStandbyFail, __ATOMIC_RELAXED),
            armcpu_sleep_stats.entries,
            armcpu_sleep_stats.phase,
            armcpu_sleep_stats.last_reason,
            armcpu_sleep_stats.last_intid,
+           armcpu_sleep_stats.ticks,
            armcpu_sleep_stats.spurious,
+           armcpu_sleep_stats.masked,
            armcpu_sleep_stats.cpu_off_failures);
 }
 
