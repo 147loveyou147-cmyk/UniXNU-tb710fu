@@ -1955,7 +1955,8 @@ IOReturn stagePublishGraphics()
     IOService *accel = native_adreno_accelerator_allocate();
     if (!accel || !accel->init() ||
         !accel->setProperty("MetalPluginName", "NativeAdrenoMetal") ||
-        !accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice")) {
+        !accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice") ||
+        !accel->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer")) {
         OSSafeReleaseNULL(accel);
         return kIOReturnNoResources;
     }
