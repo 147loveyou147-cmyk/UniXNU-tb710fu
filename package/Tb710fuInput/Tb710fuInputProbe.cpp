@@ -34,6 +34,8 @@
 #include <IOKit/IOMessage.h>
 #include "ArmCpuSleep.h"
 #include "Tb710fuStandby.h"
+#include "Tb710fuTouchPacing.h"
+#include "../Tb710fuPowerPolicy.h"
 
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
@@ -1211,8 +1213,8 @@ uint8_t gPrevTouchIds[TB710FU_HID_TOUCH_MAX_CONTACTS];
 uint16_t gPrevTouchX[TB710FU_HID_TOUCH_MAX_CONTACTS];
 uint16_t gPrevTouchY[TB710FU_HID_TOUCH_MAX_CONTACTS];
 unsigned gPrevTouchCount = 0u;
-uint64_t gLastTouchSubmitMach = 0u;
-uint64_t gLastPointerMoveMach = 0u;
+TbTouchPacing gTouchPacing = {};
+TbTouchPacing gPointerPacing = {};
 
 inline uint64_t dynamic_touch_pace_ticks(void)
 {
@@ -1303,12 +1305,8 @@ void touch_submit(const struct tb710fu_track_point *points, int count)
         }
     }
     const uint64_t submitNow = mach_absolute_time();
-    if (!topologyChanged && downCount > 0u && gTouchReportSent && gLastTouchSubmitMach != 0u) {
-        const uint64_t paceTicks = dynamic_touch_pace_ticks();
-        if (submitNow >= gLastTouchSubmitMach && (submitNow - gLastTouchSubmitMach) < paceTicks) {
-            return;
-        }
-    }
+    const uint64_t paceTicks = dynamic_touch_pace_ticks();
+    if (!topologyChanged && downCount && gTouchReportSent && !gTouchPacing.due(submitNow, paceTicks)) return;
 
     length = tb710fu_hid_touch_report(contacts, slot, report, sizeof(report));
     if (length == 0u) return;
@@ -1328,7 +1326,7 @@ void touch_submit(const struct tb710fu_track_point *points, int count)
         gPrevTouchY[j] = nextY[j];
     }
     if (downCount) __atomic_add_fetch(&gTouchActiveReports, 1u, __ATOMIC_RELAXED);
-    gLastTouchSubmitMach = submitNow;
+    gTouchPacing.sent(submitNow, paceTicks, topologyChanged);
     memcpy(gLastTouch, report, length);
     gTouchReportSent = true;
 }
@@ -1565,7 +1563,9 @@ void touch_loop(void)
             }
         }
         if (count > 0) {
-            __atomic_store_n(&gTouchLastMach, mach_absolute_time(), __ATOMIC_RELAXED);
+            const uint64_t contactTime = mach_absolute_time();
+            __atomic_store_n(&gTouchLastMach, contactTime, __ATOMIC_RELAXED);
+            if (!gPrevTouchCount) tb710fu_interaction_started(contactTime);
             __atomic_add_fetch(&gTouchContacts, 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&gTouchLastX, (uint32_t)rawPoints[0].x, __ATOMIC_RELAXED);
             __atomic_store_n(&gTouchLastY, (uint32_t)rawPoints[0].y, __ATOMIC_RELAXED);
@@ -1610,12 +1610,11 @@ void touch_loop(void)
                 if (px != pointerX || py != pointerY) {
                     const uint64_t pNow = mach_absolute_time();
                     const uint64_t pPace = dynamic_touch_pace_ticks();
-                    if (gLastPointerMoveMach == 0u || pNow < gLastPointerMoveMach ||
-                        (pNow - gLastPointerMoveMach) >= pPace) {
+                    if (gPointerPacing.due(pNow, pPace)) {
                         pointerX = px;
                         pointerY = py;
                         pointer_submit(1, pointerX, pointerY);
-                        gLastPointerMoveMach = pNow;
+                        gPointerPacing.sent(pNow, pPace, false);
                     }
                 }
             }
@@ -1631,6 +1630,7 @@ void touch_loop(void)
             pointer_submit(0, pointerX, pointerY);
             IOSleep(1);
             pointer_submit(1, pointerX, pointerY);
+            gPointerPacing.sent(mach_absolute_time(), dynamic_touch_pace_ticks(), true);
             pointerId = rawPoints[0].id;
         }
 

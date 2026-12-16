@@ -3,7 +3,7 @@
 > Authoritative compact status (hard limit: <= 80 lines; enforced by `.githooks/pre-commit`).
 > `main` is the release branch; active hardware bring-up is on `dev`.
 
-## Hardware-Verified Subsystems on `dev` (Updated 2026-12-13)
+## Hardware-Verified Subsystems on `dev` (Updated 2026-12-16)
 
 - **USB 3.0 5 Gbps OTG Host & Instant Auto-Mount (`3b791c1`, `6c782e5`)**: SM8650 QMP USB3 PHY (165 DTB settings, Type-C GPIO orientation, PM8550B rail, QSCRATCH/DWC3 PIPE clock switch), `site.AppleUSBXHCI` (`0xf88`) balanced Host↔CDC teardown, per-attempt early-U3 resume (`kern.tb710fu_otg_usb3=8` default, `tb710fu-otg-usb3=0` USB2 fallback), and `LU3LFPSRXTIM` (~300 ns U3 exit) + `snps,dis-u1/u2-entry-quirk`. B-slot `otg-v22-als-signed` (`242C5A91-703F-3000-9ACC-34DC72AE8146`) verified in both Type-C orientations: 5 Gbps enumeration in 254 ms, auto-mount `/Volumes/Ventoy`, 89.3–90.1 MB/s read with 0 link errors, clean return to `COM5` CDC.
 - **Sensors, Gravity/Accel & Native Auto-Brightness (`48c978a`, `tb710fu-als=1`)**: `Tb710fuSensors` + `sensors.pack` (`288,793` bytes) over ADSP FastRPC (`opens=424`, `reads=603`) and QRTR SSC (`5:21`). Subscribes to STK6B9X ALS (`sub=1/1`), `accel` (20 Hz), and `gravity` (10 Hz) with native `IOHIDDevice` (`0x20/0x41` & `0x20/0x73`) and sysctls (`kern.tb710fu_accel`, `kern.tb710fu_gravity`, `kern.tb710fu_orientation`). Prelinked `AppleHIDALSService` + built-in HID Feature `0x0830` (`VID=0x05ac`, `PID=0x8262`, no `kUSBContainerID`) enables native macOS CoreBrightness auto-brightness and working System Settings toggle (`DisplayServices` `1->0->1` verified).
@@ -18,6 +18,8 @@
 - **Root `/` Capacity Forwarding (`021d240`)**: `0024-tb710fu-root-data-space.patch` forwards `/System/Volumes/Data` capacity in `vfs_getattr("/")`, fixing apps reporting insufficient disk space on the sealed root volume.
 - **Wi-Fi 7 & Bluetooth (WCN7850)**: `wifi=5` native `IO80211Controller` + `unixnu-wpa_supplicant` (>1 GB traffic, 0 drops); `bt=4` 3 Mbaud UART + QCA IBS + Apple/Broadcom VSC shim + native `bluetoothd`/`BlueTool` online in macOS Control Center.
 - **Core Platform**: Internal UFS APFS boot + persistent Data volume, NT36532 SPI multi-touch, dual SY7758 backlight slider & auto-sleep, ADSP GLINK battery + PMIC-GLINK `AppleSMC`, Mac App Store / FairPlay (`acm_fastsim=1`, `vmm-hide`), and ad-hoc iOS app launch (`no-lc=1`).
+
+- **Desktop performance and connectivity (PL181–191)**: Verified Wi-Fi autojoin after cold boot, power-mode switching, touch pacing, single-ring fence reporting and A750 GMEM composition. PL191 reduced CPU time for the 480-draw PM4 fixture by 32–33%. Desktop heavy runs measured 99.17–101.65 FPS against a 105.69 FPS PL190 recheck. See [test conditions and limitations](docs/POWER_BATTERY.md).
 
 ## Open / Disabled by Default
 
