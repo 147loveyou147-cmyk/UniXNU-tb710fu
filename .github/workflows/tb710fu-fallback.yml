@@ -1,0 +1,217 @@
+name: TB710FU alternate runners
+on:
+  workflow_dispatch:
+    inputs:
+      firmware:
+        description: LZMA DarwinBoot firmware on Ubuntu (cross-compile AARCH64)
+        type: boolean
+        default: true
+      seed:
+        description: Clean 80 GiB Data seed on Intel macOS (no account)
+        type: boolean
+        default: false
+      shims:
+        description: Boot shims and Iris firmware on Intel macOS
+        type: boolean
+        default: false
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  firmware:
+    if: inputs.firmware
+    concurrency: tb710fu-uefi-lzma-cloud
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 66421cb7bb5694843aec8de1ca3d1de4c20cca38
+          path: .work/uefi-sheng
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Check firmware patches against pinned sources
+        run: python3 tools/ci_firmware.py check-patches --lzma
+      - name: Install AArch64 CLANGPDB cross tools
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential uuid-dev libssl-dev clang-18 llvm-18 lld-18 libclang-rt-18-dev \
+            mtools device-tree-compiler nasm acpica-tools
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+          for tool in clang llvm-rc llvm-lib llvm-readobj lld-link iasl nasm dtc; do command -v "$tool"; done
+          clang --version
+          lld-link --version
+          echo 'void entry(void) {}' | clang --target=aarch64-pc-windows-msvc -ffreestanding -x c -c -o "$RUNNER_TEMP/entry.obj" -
+          lld-link /machine:arm64 /entry:entry /nodefaultlib /subsystem:efi_application "/out:$RUNNER_TEMP/probe.efi" "$RUNNER_TEMP/entry.obj"
+          llvm-readobj --file-headers "$RUNNER_TEMP/probe.efi" | grep 'IMAGE_FILE_MACHINE_ARM64'
+      - name: Build LZMA-capable firmware and verify nested modules
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_firmware.py build --lzma
+      - name: Collect firmware evidence
+        if: always()
+        run: python3 tools/ci_firmware.py collect
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: tb710fu-uefi-lzma-linux-${{ github.run_id }}
+          path: .work/firmware-artifacts/
+          if-no-files-found: error
+          retention-days: 3
+  boot-shims:
+    if: inputs.shims
+    concurrency: tb710fu-intel-shims
+    runs-on: macos-26-intel
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+      - name: Build arm64e apfs_boot_util shim and NGPUADD2 addon
+        env:
+          INCLUDE_IRIS_FIRMWARE: "true"
+        run: |
+          set -euo pipefail
+          out=.work/boot-shims-out
+          fw=.work/boot-shims-fw
+          mkdir -p "$out/bootshim" "$fw/Adsp"
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          xcrun --sdk macosx clang -target arm64e-apple-macos27.0 -isysroot "$sdk" -O2 -Wall -Werror \
+            .work/UniXNU/scripts/macos-boot-shims/apfs_boot_util.c -o "$out/bootshim/apfs_boot_util"
+          codesign --force --sign - --pagesize 4096 --identifier org.unixnu.apfs_boot_util "$out/bootshim/apfs_boot_util"
+          codesign --verify --strict "$out/bootshim/apfs_boot_util"
+          cdhash=$(codesign --display --verbose=4 "$out/bootshim/apfs_boot_util" 2>&1 | sed -n 's/^CDHash=\([0-9a-f]\{40\}\)$/\1/p')
+          test -n "$cdhash"
+          echo "$cdhash" > "$out/cdhash.txt"
+          # The ADSP firmware rides in the same addon: entry paths EFI/UniXNU/firmware/Adsp/..., the layout UniXNU's
+          # firmware loader reads (PianoFirmware.h). Pinned Linux port archive, byte-checked per file; the blob is never
+          # committed, only downloaded in this job.
+          curl -fsSL --retry 3 --retry-delay 5 -o "$fw/firmware.tar.gz" \
+            "https://raw.githubusercontent.com/MeteoricmeteorLL/tb710fu-linux/16e800d4f6e5cf4a8517900a9e11eec0ebc91bd3/firmware/tb710fu-firmware-20261005.tar.gz"
+          test "$(md5 -q "$fw/firmware.tar.gz")" = "c29a0af246551ea07983cdcc5876315f"
+          gt=lib/firmware/qcom/sm8650/xiaoxin/gt
+          tar -xzf "$fw/firmware.tar.gz" -C "$fw" "$gt/adsp.mbn" "$gt/adsp_dtb.mbn"
+          cp "$fw/$gt/adsp.mbn" "$fw/Adsp/adsp.mbn"
+          cp "$fw/$gt/adsp_dtb.mbn" "$fw/Adsp/adsp_dtb.mbn"
+          chmod 0644 "$fw/Adsp/adsp.mbn" "$fw/Adsp/adsp_dtb.mbn"
+          test "$(md5 -q "$fw/Adsp/adsp.mbn")" = "a0686c2b0ed4b6a8a0250c31aa2bc46c"
+          test "$(md5 -q "$fw/Adsp/adsp_dtb.mbn")" = "4b2480da1dbff4932c6d9f4eb40222e4"
+          python3 -c 'import struct, pathlib; pathlib.Path(".work/boot-shims-out/empty.bin").write_bytes(b"NGPUADD2" + struct.pack("<IIQ", 0, 0, 24))'
+          entries=(bootshim "$out/bootshim" EFI/UniXNU/firmware/Adsp "$fw/Adsp")
+          if [[ "$INCLUDE_IRIS_FIRMWARE" == true ]]; then
+            python3 scripts/stage-tb710fu-iris-firmware.py --archive "$fw/firmware.tar.gz" \
+              --output-dir "$fw/Video" --receipt "$out/iris-firmware-receipt.json"
+            entries+=(EFI/UniXNU/firmware/Video "$fw/Video")
+            xcrun --sdk macosx clang -arch arm64 -fobjc-arc -Wall -Wextra -Werror -Wno-deprecated-declarations \
+              -framework AVFoundation -framework Foundation -framework CoreFoundation -framework CoreMedia -framework VideoToolbox \
+              scripts/tests/tb710fu_vt_decode_check.m -o "$out/tb710fu-vt-decode-check"
+            codesign --force --sign - "$out/tb710fu-vt-decode-check"
+          fi
+          python3 .work/UniXNU/scripts/addon-add-dir.py "$out/empty.bin" "$out/boot-shims.bin" "${entries[@]}"
+          rm -f "$out/empty.bin"
+          rm -rf "$fw"
+          shasum -a 256 "$out/boot-shims.bin" "$out/bootshim/apfs_boot_util"
+          ls -l "$out/boot-shims.bin"
+          echo "CDHash=$cdhash"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-boot-shims-${{ github.run_id }}
+          path: .work/boot-shims-out/
+          retention-days: 7
+  seed:
+    if: inputs.seed
+    concurrency: tb710fu-intel-seed
+    runs-on: macos-26-intel
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Check out DarwinBoot for the packed RAM disk module
+        run: |
+          set -euo pipefail
+          # make-data-seed.py imports packed_ramdisk from drivers/DarwinBoot/Test,
+          # which is a submodule the framework checkout leaves empty. Fetch only
+          # that one at the revision the framework pins, so the packing format
+          # matches the loader the payload is later built against.
+          git -C .work/UniXNU submodule update --init --depth 1 -- drivers/DarwinBoot
+          test -f .work/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py
+          # Apply upstream UniXNU/UniXNU seed-data-grow.py fixes for macOS 26
+          # runners (1a71ace5: wait for attached APFS container before resizing;
+          # ce025d6b: identify attached disks by type instead of output order).
+          git -C .work/UniXNU fetch --depth 1 origin ce025d6bc87e550590aa1e972191d98a67fa17c5
+          git -C .work/UniXNU checkout ce025d6bc87e550590aa1e972191d98a67fa17c5 -- scripts/seed-data-grow.py
+      - name: Check Intel host and install pinned ipsw binary
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          for bin in aea hdiutil diskutil; do command -v "$bin"; done
+          df -h .
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' -fLsS --retry 3 -o ipsw.tgz https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz
+          echo '2d5f28e30846598c8ef9b1a222e3403b98da8b3154f274d4f39a0a18fbec3dae  ipsw.tgz' | shasum -a 256 -c -
+          mkdir -p ipsw-tools
+          # Require exactly one matching binary even if the release has a directory prefix.
+          member=$(tar -tzf ipsw.tgz | awk -F/ '$NF == "ipsw" {print; n++} END {if (n != 1) exit 1}')
+          tar -xOzf ipsw.tgz -- "$member" > ipsw-tools/ipsw
+          chmod 755 ipsw-tools/ipsw
+          ipsw-tools/ipsw fw aea --help 2>&1 | grep -F -- '--key'
+          echo "$RUNNER_TEMP/ipsw-tools" >> "$GITHUB_PATH"
+      - name: Build clean Data seed without login or device identifiers
+        env:
+          # Public placeholder from the original workflow. No ADT is built here.
+          UNIXNU_UNIQUE_CHIP_ID: '0x30c18713'
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 tools/ci_userdata.py seed --data-gib 80 \
+            --volume-uuid A7B710F0-8650-4D27-9A01-26C5035F0001 --data-seed-max-bytes 0
+          test -s .work/artifacts/data.dbr
+          test -s .work/artifacts/data-seed.json
+      - name: Upload only the packed Data seed and its report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-data-seed-${{ github.run_id }}
+          path: |
+            .work/artifacts/data.dbr
+            .work/artifacts/data-seed.json
+          if-no-files-found: error
+          retention-days: 3
