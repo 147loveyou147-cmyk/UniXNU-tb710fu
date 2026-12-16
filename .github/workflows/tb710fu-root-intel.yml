@@ -1,0 +1,117 @@
+name: TB710FU Intel root (encrypted)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tb710fu-macos-userdata
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  root:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      # Dedicated age public recipient only. Never enter a private key into Actions.
+      AGE_RECIPIENT: age1qvsevnsphja2pkrav22tp3cwyl5qm2ulml7f2vlsfgywpj3s856q2f3p4n
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Check Intel host and install pinned ipsw binary
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          for bin in aea hdiutil diskutil; do command -v "$bin"; done
+          df -h .
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' -fLsS --retry 3 -o ipsw.tgz https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz
+          echo '2d5f28e30846598c8ef9b1a222e3403b98da8b3154f274d4f39a0a18fbec3dae  ipsw.tgz' | shasum -a 256 -c -
+          mkdir -p ipsw-tools
+          # Require exactly one matching binary even if the release has a directory prefix.
+          member=$(tar -tzf ipsw.tgz | awk -F/ '$NF == "ipsw" {print; n++} END {if (n != 1) exit 1}')
+          tar -xOzf ipsw.tgz -- "$member" > ipsw-tools/ipsw
+          chmod 755 ipsw-tools/ipsw
+          ipsw-tools/ipsw fw aea --help 2>&1 | grep -F -- '--key'
+          echo "$RUNNER_TEMP/ipsw-tools" >> "$GITHUB_PATH"
+      - name: Install pinned age wheel and check recipient before building
+        run: |
+          set -euo pipefail
+          echo 'pyrage==1.4.0 --hash=sha256:bcf4177aea91a9f48951db8001c1385baafbae62cc15d691ef43efebaab6b8db' > "$RUNNER_TEMP/age-requirements.txt"
+          python3 -m pip install --only-binary=:all: --no-deps --require-hashes -r "$RUNNER_TEMP/age-requirements.txt"
+          python3 - <<'PY'
+          import os, io, pyrage
+          recipient = pyrage.x25519.Recipient.from_str(os.environ['AGE_RECIPIENT'])
+          pyrage.encrypt_io(io.BytesIO(b'check'), io.BytesIO(), [recipient])
+          PY
+      - name: Resolve IPSW and build SHNGROOT only (no Data, ADT or login)
+        env:
+          # Public upstream default required by the CI wrapper. This job does not build a device tree.
+          UNIXNU_UNIQUE_CHIP_ID: '0x30c18713'
+        run: |
+          set -euo pipefail
+          python3 tools/ci_userdata.py dry-run
+          python3 tools/ci_userdata.py build
+          df -h .
+      - name: Verify pinned windows and stream ZIP64 into age encryption
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir sealed
+          python3 - <<'PY' | python3 -c 'import os, sys, pyrage; pyrage.encrypt_io(sys.stdin.buffer, sys.stdout.buffer, [pyrage.x25519.Recipient.from_str(os.environ["AGE_RECIPIENT"])])' > sealed/userdata-root.zip.age
+          import json, sys, tomllib, zipfile
+          from pathlib import Path
+          source = Path('.work/UniXNU').resolve()
+          folder = Path(Path('.work/resolved-work.txt').read_text().strip()).resolve() / 'userdata'
+          folder.relative_to(source / 'out')
+          image = folder / 'userdata-root.img'
+          report = folder / 'userdata-root.json'
+          info = json.loads(report.read_bytes())
+          profile = source / 'profiles/os/macos-27.3-26C5035r/profile.toml'
+          pins = tomllib.loads(profile.read_text())['root']
+          if info['hardware_tested'] is not False or image.stat().st_size != info['image_bytes']:
+              raise SystemExit('Unexpected image report or length')
+          if [w['name'] for w in info['windows']] != ['OS', 'SystemOS', 'App']:
+              raise SystemExit('Missing or unexpected root window')
+          for w in info['windows']:
+              if w['sha256'] != pins[w['name'].lower() + '_image_sha256']:
+                  raise SystemExit('Root window hash mismatch: ' + w['name'])
+          with image.open('rb') as f:
+              if f.read(8) != b'SHNGROOT':
+                  raise SystemExit('Invalid root header')
+          # No unencrypted ZIP on disk; no flash instructions in the exported report.
+          info.pop('flash_command', None)
+          class Pipe:
+              def write(self, b):
+                  return sys.stdout.buffer.write(b)
+              def flush(self):
+                  sys.stdout.buffer.flush()
+          with zipfile.ZipFile(Pipe(), 'w', zipfile.ZIP_DEFLATED, allowZip64=True, compresslevel=1) as z:
+              z.writestr(report.name, json.dumps(info, indent=2))
+              z.write(image, image.name)
+          PY
+          test -s sealed/userdata-root.zip.age
+          test "$(head -c 21 sealed/userdata-root.zip.age)" = 'age-encryption.org/v1'
+          shasum -a 256 sealed/userdata-root.zip.age
+      - name: Upload only encrypted root (one day)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-root-encrypted-${{ github.run_id }}-${{ github.run_attempt }}
+          path: sealed/userdata-root.zip.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
