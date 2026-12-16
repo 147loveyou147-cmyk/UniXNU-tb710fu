@@ -1908,7 +1908,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
                     st.cpu_off_failures);
         const bool coverClosedNow = (gCoverPin.va != 0u) &&
                                     ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
-        if ((power || cover || st.last_reason == 2u) && !coverClosedNow && root) {
+        if ((power || cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow && root) {
             (void)tb710fu_backlight_power(true);
             root->requestUserActive(gKeysDevice, cover ? "HallCover" : "PowerButton");
         }
@@ -1994,6 +1994,8 @@ void keys_loop(void)
     uint64_t pwrDownNs = 0u;
     uint64_t pwrSleepDeadlineNs = 0u;
     uint64_t sysSleepDeadlineNs = 0u;
+    uint64_t wakePromoteRetryNs = 0u;
+    const char *wakePromoteReason = nullptr;
     bool pwrSwallowed = false;
     bool releasingWake = false;
     uint64_t holdUntilNs = 0;
@@ -2004,11 +2006,50 @@ void keys_loop(void)
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
             pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
+            wakePromoteRetryNs = 0u;
+            wakePromoteReason = nullptr;
             prevStable = 0;
             pwrSwallowed = false;
             releasingWake = true;
             tb710fu_key_filter_reset(&gKeyFilter);
             keys_submit(0);
+            /* IOPMrootDomain resumes from SLEEP_STATE into DarkWake (0->9) and
+             * withholds kIOMessageSystemHasPoweredOn from registerSleepWakeInterest
+             * until FullWake. Promote DarkWake->FullWake and light the panel here
+             * immediately on a user wake (PON key or Hall cover) so one press wakes. */
+            const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) != 0u;
+            const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE) != 0u;
+            const auto &st = armcpu_sleep_stats;
+            const bool coverClosedNow = (gCoverPin.va != 0u) &&
+                                        ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
+            if ((power || cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow) {
+                const char *reason = cover ? "HallCover" : "PowerButton";
+                TB710FU_LOG("standby: resume wake (%s, reason=%u) -> UserActive + backlight ON\n",
+                            reason, st.last_reason);
+                if (auto *root = ::IOService::getPMRootDomain()) {
+                    root->requestUserActive(gKeysDevice, reason);
+                }
+                (void)tb710fu_backlight_power(true);
+                if (cover) __atomic_add_fetch(&gCoverOpens, 1u, __ATOMIC_RELAXED);
+                else __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
+                /* Retry requestUserActive once after 200 ms in case IOPMrootDomain
+                 * was still finishing SLEEP_STATE->ON_STATE (0->9) on the first call. */
+                wakePromoteReason = reason;
+                wakePromoteRetryNs = now + 200000000ull;
+            }
+        }
+        if (wakePromoteRetryNs != 0u && now >= wakePromoteRetryNs) {
+            wakePromoteRetryNs = 0u;
+            const char *reason = wakePromoteReason ? wakePromoteReason : "PowerButton";
+            wakePromoteReason = nullptr;
+            const bool coverClosedNow = (gCoverPin.va != 0u) &&
+                                        ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
+            if (!coverClosedNow) {
+                if (auto *root = ::IOService::getPMRootDomain()) {
+                    root->requestUserActive(gKeysDevice, reason);
+                }
+                (void)tb710fu_backlight_power(true);
+            }
         }
         if (pwrSleepDeadlineNs != 0u && now >= pwrSleepDeadlineNs) {
             pwrSleepDeadlineNs = 0u;
@@ -2058,6 +2099,8 @@ void keys_loop(void)
                 __atomic_add_fetch(&gKeyPowerPresses, 1u, __ATOMIC_RELAXED);
                 pwrSleepDeadlineNs = 0u;
                 sysSleepDeadlineNs = 0u;
+                wakePromoteRetryNs = 0u;
+                wakePromoteReason = nullptr;
                 if (tb710fu_backlight_is_off()) {
                     pwrSwallowed = true;
                     TB710FU_LOG("keys: power down (asleep) -> wake + backlight ON\n");
@@ -2115,6 +2158,8 @@ void keys_loop(void)
                     if (prevClosed >= 0) {
                         if (rawClosed) {
                             pwrSleepDeadlineNs = 0u;
+                            wakePromoteRetryNs = 0u;
+                            wakePromoteReason = nullptr;
                             if (!tb710fu_backlight_is_off()) {
                                 TB710FU_LOG("cover: closed (GPIO66=0) -> backlight OFF\n");
                                 if (tb710fu_backlight_power(false)) {
