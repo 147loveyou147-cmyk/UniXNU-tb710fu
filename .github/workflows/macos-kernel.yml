@@ -2,6 +2,11 @@ name: TB710FU macOS 27 kernel
 on:
   workflow_dispatch:
     inputs:
+      build_host:
+        description: macOS 26 build host (target remains arm64e)
+        type: choice
+        options: [macos-26-intel, macos-26]
+        default: macos-26-intel
       stage:
         description: Prelink builds the native kernel and the strict macOS fileset in one job
         type: choice
@@ -22,9 +27,21 @@ defaults:
     shell: bash
 jobs:
   kernel:
-    runs-on: macos-26
+    runs-on: ${{ inputs.build_host == 'macos-26-intel' && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 90
     steps:
+      - name: Check Xcode and arm64e cross-compilation
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          uname -m
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          xcrun --sdk iphoneos --show-sdk-version
+          probe="$RUNNER_TEMP/tb710fu-arm64e.o"
+          echo 'int tb710fu_probe(void) { return 0; }' | xcrun --sdk macosx clang -target arm64e-apple-macos15.0 -ffreestanding -x c -c -o "$probe" -
+          xcrun lipo -info "$probe"
+          xcrun lipo -archs "$probe" | grep -w arm64e
       - name: Check out the private device project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -61,23 +78,69 @@ jobs:
           clang++ -std=c++17 -Wall -Wextra -Werror tests/tb710fu_ucsi_test.cpp -o "${RUNNER_TEMP}/tb710fu-ucsi-test"
           "${RUNNER_TEMP}/tb710fu-ucsi-test"
       - name: Restore Homebrew bottle cache
+        if: runner.arch == 'ARM64'
         id: restore-brew
         continue-on-error: true
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache v4.3.0
         with:
           path: ~/Library/Caches/Homebrew
-          key: brew-bottles-macos26-llvm-lld-mtools-dtc-unifdef-v1
-      - name: Install the official host tools
+          key: brew-bottles-macos26-${{ runner.arch }}-llvm-lld-mtools-dtc-unifdef-v1
+      # This workflow builds kernel/prelink, not UEFI or a FAT payload. Intel
+      # runners already ship LLVM 20. Never start a source build of LLVM/LLD.
+      - name: Select preinstalled LLVM on Intel
+        if: runner.arch == 'X64'
+        timeout-minutes: 3
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
-          if ! command -v unifdef >/dev/null; then
-            brew install unifdef
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          prefix="$(brew --prefix)"
+          llvm="$prefix/opt/llvm"
+          if [[ ! -e "$llvm" && ! -L "$llvm" ]]; then
+            if [[ ! -x "$prefix/opt/llvm@20/bin/llvm-objcopy" ]]; then
+              echo '::error::No preinstalled LLVM 20 found on Intel. Check the runner image or select macos-26.'
+              exit 1
+            fi
+            # Both the pinned framework and the Wi-Fi builder look up opt/llvm.
+            # Create only a missing alias on this disposable hosted runner.
+            ln -s "$prefix/opt/llvm@20" "$llvm"
           fi
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          xcrun --sdk macosx --show-sdk-version
+          echo "LLVM prefix: $llvm"
+          ls -ld "$llvm"
+          test "$(brew --prefix llvm)" = "$llvm"
+      - name: Install Homebrew host tools on Apple silicon
+        if: runner.arch == 'ARM64'
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          brew install --verbose llvm lld mtools dtc
+      - name: Locate unifdef and verify host tools
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          if ! command -v unifdef >/dev/null; then
+            if path="$(xcrun --find unifdef 2>/dev/null)"; then
+              mkdir -p "$RUNNER_TEMP/tb710fu-tools"
+              ln -s "$path" "$RUNNER_TEMP/tb710fu-tools/unifdef"
+              export PATH="$RUNNER_TEMP/tb710fu-tools:$PATH"
+              echo "$RUNNER_TEMP/tb710fu-tools" >> "$GITHUB_PATH"
+            else
+              brew install --verbose unifdef
+              bin="$(brew --prefix unifdef)/bin"
+              export PATH="$bin:$PATH"
+              echo "$bin" >> "$GITHUB_PATH"
+            fi
+          fi
+          for tool in git make clang cmake ninja unifdef xcodebuild; do command -v "$tool"; done
+          llvm="$(brew --prefix llvm)/bin"
+          for tool in llvm-nm llvm-objcopy llvm-objdump; do
+            echo "Checking $llvm/$tool"
+            "$llvm/$tool" --version
+          done
+          # Keep Xcode clang first for host tools. The framework selects LLVM for archives.
+          probe="$RUNNER_TEMP/tb710fu-arm64e.o"
+          "$llvm/llvm-objcopy" --redefine-sym _tb710fu_probe=_tb710fu_checked "$probe" "$probe.checked"
+          "$llvm/llvm-nm" --defined-only "$probe.checked" | grep -w _tb710fu_checked
+          xcrun lipo -archs "$probe.checked" | grep -w arm64e
+          echo "CI_LLVM=$(shasum -a 256 "$llvm/llvm-objcopy" | cut -d' ' -f1)" >> "$GITHUB_ENV"
           df -h .
       # A cold cloud run compiles ~950 XNU objects twice: one bootstrap pass that only
       # leaves the compile records and one real pass with the archive set (CURRENT_STATUS
@@ -94,7 +157,7 @@ jobs:
             echo "CI_XCODE_VERSION=$(xcodebuild -version | tr '\n' ' ' | sed 's/  */ /g')"
             echo "CI_MACOS_SDK=$(xcrun --sdk macosx --show-sdk-version)"
             echo "CI_IPHONEOS_SDK=$(xcrun --sdk iphoneos --show-sdk-version)"
-            echo "CI_HOST=$(sw_vers -productVersion)-$(uname -m)"
+            echo "CI_HOST=$(sw_vers -productVersion)-$(uname -m)-${CI_LLVM}"
           } >> "$GITHUB_ENV"
       - name: Compute the cloud-build cache identity
         id: cache-key
